@@ -175,8 +175,8 @@ struct Layer {
     bool kvs_on = false;                      //   a prefill call holds the scratch (kv_in .. kv_out)
     bf16* kvsnap = nullptr;                   // [dsv4-rel2-p1] the ring at the prompt-end snapshot (ring mode)
     int* d_slot = nullptr;                    // [NE] global slot (card * GS + index) or -1, on the owner (routing: CAR, prediction)
-    int* d_ls[3] = {};                        // R9: [NE] slot index on card k or -1, on card k (the GEMV kernels read it)
-    int* d_dls[3] = {};                       // R16 pool split: [NE] pool slot index on card k or -1, on card k
+    int* d_ls[NCMAX] = {};                        // R9: [NE] slot index on card k or -1, on card k (the GEMV kernels read it)
+    int* d_dls[NCMAX] = {};                       // R16 pool split: [NE] pool slot index on card k or -1, on card k
     std::vector<int> h_slot;                  // global slot or -1
     std::vector<int8_t> hfmt;                 // host tier format per expert (-1: no host copy)
     std::vector<const uint8_t*> hx;           // host copy per expert
@@ -213,7 +213,7 @@ struct Layer {
         F8 wq_b, wo_a, wo_b;
         float* sink = nullptr;
         bf16* ring = nullptr;   // other cards: window KV ring [ARING][512] (position p at row p % ARING)
-    } ash[3];
+    } ash[NCMAX];   // [dsv4-nc4] 每卡一份 attention 分片（原写死 3 → 4 卡越界写）
 };
 constexpr int ARING = 256;                    // >= WIN + MAXR
 constexpr int X1W = (QLR + HD / 2 + ITOPK + HD / 2 + IDIM / 2 + 2) / 3, X2W = 3 * OLR / 3, X3W = 1728 / 3;   // LL12 words per row
@@ -928,15 +928,15 @@ public:
     bf16* h_emb = nullptr;       // pinned staging [chunk][5120]
     bf16* head = nullptr;        // on the last card (without the head split)
     bool hsplit = false;         // R9: head rows [hr[k], hr[k+1]) on card k
-    bf16* head_k[3] = {};
-    int hr[4] = {};
-    cudaEvent_t ev_hx = nullptr, ev_hd[3] = {};
-    cudaEvent_t ev_probe[3] = {};   // review r9 M4: never recorded (context error probe of the host spins); r10 L3: per card
+    bf16* head_k[NCMAX] = {};
+    int hr[NCMAX + 1] = {};
+    cudaEvent_t ev_hx = nullptr, ev_hd[NCMAX] = {};
+    cudaEvent_t ev_probe[NCMAX] = {};   // review r9 M4: never recorded (context error probe of the host spins); r10 L3: per card
     // R10 whole-step decode graph (one multi-device graph per step parity, captured one step ahead on the enqueue
     // thread; per-step parameters come from the capture through cudaGraphExecUpdate, instantiate on a topology change)
     struct GSlot {
-        cudaGraphExec_t ex[3] = {};      // R10: one single-device graph per card (no cross-card edges)
-        cudaGraph_t pend[3] = {};      // captured graph whose update failed in a capture beside a running step: it is
+        cudaGraphExec_t ex[NCMAX] = {};      // R10: one single-device graph per card (no cross-card edges)
+        cudaGraph_t pend[NCMAX] = {};      // captured graph whose update failed in a capture beside a running step: it is
                                          // instantiated at the boundary (instantiate / exec destroy while a step graph
                                          // waits for the lane deadlocked: R10-4)
         bool ready = false;              // captured for position s, not launched yet
@@ -1044,12 +1044,12 @@ public:
     GmState* gm = nullptr;   // release prep [dsv4-rel-gguf]: --gguf (the whole model from the GGUF), else null
     std::vector<std::vector<double>> use_cnt;   // [dsv4-rel-gguf]: routed-expert counts (learned profile, decayed)
     bool eg_q6k = false;     // [dsv4-rel-gguf]: Engram rows are the GGUF's Q6_K (210 B), else the checkpoint's FP8
-    F8 head_q, head_qk[3];   // [dsv4-rel-q8]: Q8_0 head (whole / per-card rows with the head split)
+    F8 head_q, head_qk[NCMAX];   // [dsv4-rel-q8]: Q8_0 head (whole / per-card rows with the head split)
     void* samp = nullptr;    // [dsv4-rel-sample]: sampler block on the last card (null / !samp_on: greedy)
     bool samp_on = false;
     int* h_emit = nullptr;   // pinned: the sampled acceptance [count, tokens]
     float* h_hx = nullptr;             // [dsv4-rel-hostx]: the head input rows in mapped host memory (no-P2P head split)
-    float* h_hl[3] = {};               // the other cards' logit slices on their way to the last card (pinned)
+    float* h_hl[NCMAX] = {};               // the other cards' logit slices on their way to the last card (pinned)
     // R13 swap tier: free host FP4 expert buffers (own = separately allocated), homes for evicted experts without a
     // host copy; an admitted FP4-host expert gives its buffer back once resident
     bool swap = false;
@@ -1463,15 +1463,15 @@ static inline void DPT(const char* lab, cudaStream_t st) {
     DCK(cudaEventRecord(g_dev[g_dn], st));
     g_dlab[g_dn++] = lab;
 }
-static cudaEvent_t g_dhe[3][2];   // R22: the head GEMV share of cards 0 / 1 on their own streams (draft calls)
+static cudaEvent_t g_dhe[NCMAX][2];   // R22: the head GEMV share of cards 0 / 1 on their own streams (draft calls)
 static bool g_dhon = false;
 // R23 [dsv4-r23-hgap] DSV4_HPROF=1: every eager head GEMV (target verify / one-row, drafter) timed per card on its own
 // stream by cudaEvents (only the GEMV: after the x hand-off wait), read one call later (no host sync added)
 static const bool E_hprof = getenv("DSV4_HPROF") != nullptr;
-struct HProf { cudaEvent_t e[3][2] = {}; int kind = -1, m = 0, nc = 0; };   // kind 0 target, 1 drafter
+struct HProf { cudaEvent_t e[NCMAX][2] = {}; int kind = -1, m = 0, nc = 0; };   // kind 0 target, 1 drafter
 static HProf g_hp[2];
 static int g_hpi = 0;
-static double g_hpacc[2][MAXR + 1][3] = {};
+static double g_hpacc[2][MAXR + 1][NCMAX] = {};   // [dsv4-nc4]
 static long g_hpn[2][MAXR + 1] = {};
 // R23 [dsv4-r23-hstore]: the split head's m >= 2 rows with k_gemv_bf16s (block-staged 32-128 B stores into the last
 // card's logits instead of 4 B remote stores per (row, x row); RPW rows per warp by the microbench, hgap/b3-b4);
@@ -1511,7 +1511,7 @@ static void hp_read(HProf& h) {
     g_hpn[h.kind][h.m]++;
     h.kind = -1;
 }
-static double g_dhacc[3] = {};
+static double g_dhacc[NCMAX] = {};   // [dsv4-nc4]
 static int* g_drids = nullptr;   // R22 profile: the drafter's routing per stage (pinned host, 3 x 48 ints)
 static long g_dpairs = 0, g_ddist = 0, g_dstages = 0;
 static void dp_close() {   // after the stream sync
@@ -1709,13 +1709,13 @@ static const char* MTAG[] = {"context/other", "workspaces (prefill + decode)", "
                              "slot tables / small"};
 constexpr int NMTAG = 11;
 static int g_mtag = 0;
-static double g_mb[3][NMTAG] = {};
+static double g_mb[NCMAX][NMTAG] = {};   // [dsv4-nc4] 显存审计按卡
 static void* dmalloc(size_t b) {
     void* p = nullptr;
     DCK(cudaMalloc(&p, std::max<size_t>(b, 16)));
     int d = 0;
     cudaGetDevice(&d);
-    if (d >= 0 && d < 3) g_mb[d][g_mtag] += (double)std::max<size_t>(b, 16);
+    if (d >= 0 && d < NCMAX) g_mb[d][g_mtag] += (double)std::max<size_t>(b, 16);
     return p;
 }
 static void dfree(void* p, size_t b) {   // R23 (review r22 L8): a dmalloc'd buffer back, with its accounting
@@ -1723,7 +1723,7 @@ static void dfree(void* p, size_t b) {   // R23 (review r22 L8): a dmalloc'd buf
     DCK(cudaFree(p));
     int d = 0;
     cudaGetDevice(&d);
-    if (d >= 0 && d < 3) g_mb[d][g_mtag] -= (double)std::max<size_t>(b, 16);
+    if (d >= 0 && d < NCMAX) g_mb[d][g_mtag] -= (double)std::max<size_t>(b, 16);
 }
 // [dsv4-rel2-p1] window K/V layout: a ring of ARING rows per layer on the owner (row p & (ARING - 1), the peers' ring
 // layout), a fixed prefill scratch of chunk + WIN rows per main layer (never borrowed from the pool) and a snapshot
@@ -2099,7 +2099,7 @@ static void lz_buf_init(Card& c, Card::LzBuf& b, size_t cap, size_t base) {
     b.va = (unsigned long long)va;
     DCHECK(lz_mk(c, b.base, &b.hbase) && lz_map(c, b.va, b.base, b.hbase), "card %d: VMM mapping of %zu bytes failed (DSV4_NOCTXLAZY=1: static context reservation)", c.dev, b.base);
     if (lz_zero() & 1) DCK(cudaMemset((void*)(uintptr_t)b.va, 0, b.base));
-    if (c.dev >= 0 && c.dev < 3) g_mb[c.dev][g_mtag] += (double)b.base;
+    if (c.dev >= 0 && c.dev < NCMAX) g_mb[c.dev][g_mtag] += (double)b.base;
 }
 // the whole buffer mapped from own memory (a card without loan zones; at load)
 static bool lz_buf_full(Card& c, Card::LzBuf& b) {
@@ -2113,7 +2113,7 @@ static bool lz_buf_full(Card& c, Card::LzBuf& b) {
         b.fresh.push_back(h);
         b.ch.push_back(-(int)b.fresh.size());   // < 0: own handle fresh[-1 - x]
         b.mapped += LZG;
-        if (c.dev >= 0 && c.dev < 3) g_mb[c.dev][2] += (double)LZG;
+        if (c.dev >= 0 && c.dev < NCMAX) g_mb[c.dev][2] += (double)LZG;
     }
     b.base = b.mapped;   // review rel7 M2: part of the base (never given back); ch / fresh keep the handles
     return true;
@@ -2133,7 +2133,7 @@ static void lz_cap_ctx(Engine* E, Card& c, const size_t base[12], size_t keep) {
             b.mapped -= LZG;
             DCHECK(lzd().unmap(b.va + b.mapped, LZG) == CUDA_SUCCESS, "card %d: context cap: unmap failed", c.dev);
             if (x < 0) lzd().release((CUmemGenericAllocationHandle)b.fresh[-1 - x]);
-            if (c.dev >= 0 && c.dev < 3) g_mb[c.dev][2] -= (double)LZG;
+            if (c.dev >= 0 && c.dev < NCMAX) g_mb[c.dev][2] -= (double)LZG;
         }
         b.ch.clear();
         b.fresh.clear();
@@ -2194,7 +2194,7 @@ static void lz_cap_ctx(Engine* E, Card& c, const size_t base[12], size_t keep) {
                 b.mapped -= LZG;
                 DCHECK(lzd().unmap(b.va + b.mapped, LZG) == CUDA_SUCCESS, "card %d: context cap: unmap failed", c.dev);
                 if (x < 0) lzd().release((CUmemGenericAllocationHandle)b.fresh[-1 - x]);
-                if (c.dev >= 0 && c.dev < 3) g_mb[c.dev][2] -= (double)LZG;
+                if (c.dev >= 0 && c.dev < NCMAX) g_mb[c.dev][2] -= (double)LZG;
             }
             b.ch.clear();
             b.fresh.clear();
@@ -2309,7 +2309,7 @@ static bool lz_pool_alloc(Engine* E, Card& c, size_t off) {
     c.dpool = (uint8_t*)(uintptr_t)va;
     c.lz_vmm = true;
     if (lz_zero() & 2) DCK(cudaMemset(c.dpool, 0, tot));
-    if (c.dev >= 0 && c.dev < 3) g_mb[c.dev][g_mtag] += (double)off;
+    if (c.dev >= 0 && c.dev < NCMAX) g_mb[c.dev][g_mtag] += (double)off;
     return true;
 }
 // the pool memory back (the pool is sized again, review r19 M1; nothing lent at load)
@@ -3924,7 +3924,7 @@ Engine* create(const Options& opt) {
             DCK(cudaMemcpy(E->head, h.data, h.nbytes, cudaMemcpyHostToDevice));
         }
         E->fnorm = up_f32(st.get("norm.weight"));
-        for (size_t k = 0; k < E->cards.size() && k < 3; k++) {
+        for (size_t k = 0; k < E->cards.size(); k++) {
             DevGuard dg(E->cards[k].dev);
             DCK(cudaEventCreateWithFlags(&E->ev_probe[k], cudaEventDisableTiming));
         }
@@ -4453,7 +4453,7 @@ Engine* create(const Options& opt) {
                         cudaGetLastError();
                         if (got) {
                             c.dpool = (uint8_t*)pp;
-                            if (c.dev >= 0 && c.dev < 3) g_mb[c.dev][g_mtag] += (double)std::max<size_t>(off, 1);
+                            if (c.dev >= 0 && c.dev < NCMAX) g_mb[c.dev][g_mtag] += (double)std::max<size_t>(off, 1);
                         }
                     }
                     if (!got) {   // [kb-dsv4-load] the VRAM went to another process since the sizing: size again, smaller
@@ -6964,7 +6964,7 @@ static const bool E_x2q_off = getenv("DSV4_NOX2Q") != nullptr;
 // every card's int8 scratch allocated)
 static bool x2q_on(const Engine* E, const Layer& W, int n) {
     if (E_x2q_off || n > MAXR) return false;
-    for (int j = 0; j < (int)E->cards.size() && j < 3; j++)
+    for (int j = 0; j < (int)E->cards.size(); j++)
         if (!W.ash[j].wo_b.sq || W.ash[j].ng <= 0 || !E->cards[j].d_di8) return false;
     return true;
 }
@@ -8925,7 +8925,7 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
     bool sdone = false;
     auto add_s = [&]() {
         sdone = true;
-        int hk[3], nh = 0;
+        int hk[NCMAX], nh = 0;   // [dsv4-nc4] 4 卡时 helper 可到 3 个
         for (int k = 0; k < NC; k++)
             if (hsk[k] && rwork[k]) hk[nh++] = k;
         if (!E_hsred_off && !E->hostx && nh == 2) {   // [dsv4-pf15-hsred]
@@ -11453,7 +11453,7 @@ static bool ws_alloc_big_all(Engine* E) {
         Card& c = E->cards[j];
         if (c.big) continue;
         DevGuard dg(c.dev);
-        if (c.dev >= 0 && c.dev < 3) g_mb[c.dev][1] += (double)nb;   // VRAM audit: workspaces
+        if (c.dev >= 0 && c.dev < NCMAX) g_mb[c.dev][1] += (double)nb;   // VRAM audit: workspaces
         ws_big_carve(E, c, bp[j]);
     }
     return true;
@@ -13015,7 +13015,7 @@ static void hspin(Engine* E, const volatile int* f, int v, const char* what) {
                 said = true;
                 logf_("WARNING still waiting for %s after 5 s (flag %d, want %d, layer %d)\n", what, *f, v, g_wl);
             }
-            for (int k = 0; k < 3; k++) {   // never recorded: success unless that card's context is broken
+            for (int k = 0; k < (int)E->cards.size(); k++) {: success unless that card's context is broken
                 if (!E->ev_probe[k]) continue;
                 cudaError_t er = cudaEventQuery(E->ev_probe[k]);
                 DCHECK(er == cudaSuccess || er == cudaErrorNotReady, "waiting for %s: CUDA error %s (card %d)", what,
