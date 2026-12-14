@@ -7501,9 +7501,10 @@ static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n
             k.sel_tag = tag;
         }
     }
-    int ord[NCMAX] = {-1, -1, -1, oi}, no = 0;   // the other cards first (theirs is the larger share)
+    int ord[NCMAX] = {}, no = 0;   // the other cards first (theirs is the larger share), the owner last
     for (int j = 0; j < NC; j++)
         if (j != oi) ord[no++] = j;
+    ord[no] = oi;   // [dsv4-nc4-fix] 原版 oi 固定在 ord[NC-1]；聚合初始化写死下标 3 对 NC=3 是越界
     for (int jj = 0; jj < NC; jj++) {   // [dsv4-nc4]
         const int j = ord[jj];
         Card& k = E->cards[j];
