@@ -2726,8 +2726,9 @@ static void vram_steal_hook(int k, bool late) {
 #include "gguf_model.h"   // release prep [dsv4-rel-gguf]
 // [dsv4-rel-hostx]: an LL12 receive buffer: device memory with P2P, else mapped pinned host memory (portable: every
 // card stores / polls through the same address over PCIe); zeroed
+static const bool E_xhybrid = getenv("DSV4_XHYBRID") != nullptr;   // [dsv4-nc4-xhybrid] decode 环走 host mapped，prefill 保持 P2P 直连
 static void* xalloc(Engine* E, size_t b) {
-    if (!E->hostx) return dmalloc(b);
+    if (!E->hostx && !E_xhybrid) return dmalloc(b);   // [dsv4-nc4-xhybrid]
     void* h = nullptr;
     DCK(cudaHostAlloc(&h, b, cudaHostAllocPortable | cudaHostAllocMapped));
     memset(h, 0, b);
@@ -2829,7 +2830,7 @@ static void hand_off(Engine* E, Card& c, Card& p, int n) {
     DCK(cudaMemcpyAsync(c.cand, q + o3, b3, cudaMemcpyHostToDevice, c.st));
 }
 static void xzero(Engine* E, void* p, size_t b) {
-    if (E->hostx) memset(p, 0, b);
+    if (E->hostx || E_xhybrid) memset(p, 0, b);   // [dsv4-nc4-xhybrid] host 环用 memset
     else DCK(cudaMemset(p, 0, b));
 }
 // the embedding row of token t as bf16 (the checkpoint's BF16 as is; [dsv4-rel-q8] a GGUF Q8_0 row decoded: int8 x fp16
@@ -3206,7 +3207,7 @@ Engine* create(const Options& opt) {
         // (GGUF pool mode only: its splits exchange through LL12 receive words and staged copies alone)
         E->hostx = !E->asplit && NC >= 3 && !o.gguf_dir.empty() && !getenv("DSV4_NOHOSTX");
         if (E->hostx) E->asplit = true;
-        if (E->hostx && !getenv("DSV4_NOLLGATE")) {   // [dsv4-rel-pollbo]: one poller per block on host words
+        if ((E->hostx || E_xhybrid) && !getenv("DSV4_NOLLGATE")) {   // [dsv4-rel-pollbo]: one poller per block on host words; [dsv4-nc4-xhybrid]
             const int one = 1;
             for (int k = 0; k < NC; k++) {
                 DevGuard dg(E->cards[k].dev);
