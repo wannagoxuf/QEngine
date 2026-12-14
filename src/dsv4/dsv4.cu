@@ -7010,6 +7010,7 @@ static void attn_share(Engine* E, Card& k, int ki, const Layer& W, int l, int s,
                        const bf16* kvw, int kmask, unsigned tag, int stage) {
     const Layer::AShare& A = W.ash[ki];
     cudaStream_t st = k.st;
+    const int NC = (int)E->cards.size();   // [dsv4-nc4]
     const int SQ = 512;
     float* q = (float*)k.phase;
     float* o = q + (size_t)SQ * NH * HD;
@@ -7038,9 +7039,9 @@ static void attn_share(Engine* E, Card& k, int ki, const Layer& W, int l, int s,
         linq(k, A.wo_a, o + (size_t)A.g0 * AT_HG * HD, NH * HD, n, o2 + (size_t)A.g0 * OLR, OG * OLR, OLR,
              oq ? oq + (size_t)h0 * HD : nullptr);
         // X2: my o2 columns to the other two cards
-        uint4* dst[2] = {};
+        uint4* dst[NCMAX - 1] = {};   // [dsv4-nc4]
         int nd = 0;
-        for (int j = 0; j < 3; j++)
+        for (int j = 0; j < NC; j++)
             if (j != ki) dst[nd++] = E->cards[j].rx2 + (size_t)ki * MAXR * X2W;
         if (x2q_on(E, W, n)) {   // [dsv4-dec2-x2q]: my columns as wo_b's int8 input (k_q8r's values), sent int8 + scales
             int8_t* q = k.d_di8 + (size_t)A.g0 * OLR;
@@ -7048,27 +7049,34 @@ static void attn_share(Engine* E, Card& k, int ki, const Layer& W, int l, int s,
             const int kc = A.ng * OLR;
             k_q8rs<<<cdiv((size_t)n * kc, 256), 256, 0, st>>>(o2 + (size_t)A.g0 * OLR, OG * OLR, n, kc, q, OG * OLR, qs,
                                                               OG * OLR / 32);
-            xpush(k, xseg({{q, OG * OLR / 4, kc / 4, 0, -1}, {qs, OG * OLR / 32, kc / 32, 0, -1}}), n, dst[0], dst[1], tag + 1);
+            xpush(k, xseg({{q, OG * OLR / 4, kc / 4, 0, -1}, {qs, OG * OLR / 32, kc / 32, 0, -1}}), n, dst[0], dst[1], tag + 1, nd > 2 ? dst[2] : nullptr);
             return;
         }
-        xpush(k, xseg({{o2 + (size_t)A.g0 * OLR, OG * OLR, A.ng * OLR, 0, -1}}), n, dst[0], dst[1], tag + 1);
+        xpush(k, xseg({{o2 + (size_t)A.g0 * OLR, OG * OLR, A.ng * OLR, 0, -1}}), n, dst[0], dst[1], tag + 1, nd > 2 ? dst[2] : nullptr);
         return;
     }
     const bool x2q = x2q_on(E, W, n);
     {   // theirs into mine (R10: both peers in one launch)
-        int js[2], nj = 0;
-        for (int j = 0; j < 3; j++)
+        int js[NCMAX - 1], nj = 0;   // [dsv4-nc4]
+        for (int j = 0; j < NC; j++)
             if (j != ki) js[nj++] = j;
-        const Layer::AShare &B0 = W.ash[js[0]], &B1 = W.ash[js[1]];
+        const Layer::AShare &B0 = W.ash[js[0]], &B1 = W.ash[js[1]];   // [dsv4-nc4] 4 卡还有 B2 = js[2]
+        XSeg t0{}, t1{}, t2{};
         if (x2q) {   // [dsv4-dec2-x2q]: their int8 columns + scales straight into wo_b's input
             auto seg = [&](const Layer::AShare& B) {
                 return xseg({{k.d_di8 + (size_t)B.g0 * OLR, OG * OLR / 4, B.ng * OLR / 4, 0, -1},
                              {k.d_di8s + (size_t)B.g0 * OLR / 32, OG * OLR / 32, B.ng * OLR / 32, 0, -1}});
             };
-            xpull2(k, seg(B0), k.rx2 + (size_t)js[0] * MAXR * X2W, seg(B1), k.rx2 + (size_t)js[1] * MAXR * X2W, n, tag + 1);
-        } else
-        xpull2(k, xseg({{o2 + (size_t)B0.g0 * OLR, OG * OLR, B0.ng * OLR, 0, -1}}), k.rx2 + (size_t)js[0] * MAXR * X2W,
-               xseg({{o2 + (size_t)B1.g0 * OLR, OG * OLR, B1.ng * OLR, 0, -1}}), k.rx2 + (size_t)js[1] * MAXR * X2W, n,
+            t0 = seg(B0);
+            t1 = seg(B1);
+            if (nj > 2) t2 = seg(W.ash[js[2]]);
+        } else {
+            t0 = xseg({{o2 + (size_t)B0.g0 * OLR, OG * OLR, B0.ng * OLR, 0, -1}});
+            t1 = xseg({{o2 + (size_t)B1.g0 * OLR, OG * OLR, B1.ng * OLR, 0, -1}});
+            if (nj > 2) t2 = xseg({{o2 + (size_t)W.ash[js[2]].g0 * OLR, OG * OLR, W.ash[js[2]].ng * OLR, 0, -1}});
+        }
+        xpull2(k, t0, k.rx2 + (size_t)js[0] * MAXR * X2W, t1, k.rx2 + (size_t)js[1] * MAXR * X2W, n, tag + 1,
+               nj > 2 ? &t2 : nullptr, nj > 2 ? k.rx2 + (size_t)js[2] * MAXR * X2W : nullptr);
                tag + 1);
     }
     const bool own = ki == W.card;
@@ -7084,6 +7092,7 @@ static void attn_share(Engine* E, Card& k, int ki, const Layer& W, int l, int s,
 static bool E_astage_off = getenv("DSV4_NOASTAGE") != nullptr;   // R9: old order (each card's whole share in turn)
 static void attn_split(Engine* E, Card& c, const Layer& W, int l, int s, int n, int nsel, int kind) {
     const unsigned tag = (E->xseq * 64u + (unsigned)l) * 8u + 1u;   // X1..X3 = + 0..2; R9 X4 / X5 = + 3 / + 4
+    const int NC = (int)E->cards.size();   // [dsv4-nc4]
     const int oi = W.card;
     // X1 from the owner: qr [n][1280] fp32, window rows [n][512] bf16 (= 256 u32), selection [n][512] when used
     void* q1 = qrb_on() ? (void*)c.qrb : (void*)c.qr;
@@ -7098,11 +7107,11 @@ static void attn_split(Engine* E, Card& c, const Layer& W, int l, int s, int n, 
         xseg_add(g1, c.src[csi].ckv + (size_t)cg0 * HD, HD / 2, HD / 2, cng);
         xseg_add(g1, c.src[csi].ik + (size_t)cg0 * IDIM, IDIM / 2, IDIM / 2, cng);
     }
-    uint4* dst[2] = {};
+    uint4* dst[NCMAX - 1] = {};   // [dsv4-nc4]
     int nd = 0;
-    for (int j = 0; j < 3; j++)
+    for (int j = 0; j < NC; j++)
         if (j != oi) dst[nd++] = E->cards[j].rx1;
-    xpush(c, g1, n, dst[0], dst[1], tag);
+    xpush(c, g1, n, dst[0], dst[1], tag, nd > 2 ? dst[2] : nullptr);
     auto share = [&](int j, int stage) {
         Card& k = E->cards[j];
         DCK(cudaSetDevice(k.dev));
@@ -7119,29 +7128,30 @@ static void attn_split(Engine* E, Card& c, const Layer& W, int l, int s, int n, 
         }
         attn_share(E, k, j, W, l, s, n, nsel, kind, j == oi ? W.kvw : A.ring, j == oi ? W.kmask : ARING - 1, tag, stage);
     };
-    int ord[3], no = 0;   // stages 0, 1: owner first; stage 2: the others first (the owner then waits for their X3)
+    int ord[NCMAX], no = 0;   // stages 0, 1: owner first; stage 2: the others first (the owner then waits for their X3)
     ord[no++] = oi;
-    for (int j = 0; j < 3; j++)
+    for (int j = 0; j < NC; j++)
         if (j != oi) ord[no++] = j;
     if (E_astage_off) {
-        for (int i = 1; i < 3; i++)
+        for (int i = 1; i < NC; i++)
             for (int stg = 0; stg < 3; stg++) share(ord[i], stg);
         for (int stg = 0; stg < 3; stg++) share(oi, stg);
     } else {
         for (int stg = 0; stg < 2; stg++)
-            for (int i = 0; i < 3; i++) share(ord[i], stg);
-        share(ord[1], 2);
-        share(ord[2], 2);
+            for (int i = 0; i < NC; i++) share(ord[i], stg);
+        for (int i = 1; i < NC; i++) share(ord[i], 2);   // [dsv4-nc4] 原 ord[1] / ord[2] 两条
         share(oi, 2);
     }
     DCK(cudaSetDevice(c.dev));
     {   // X3: the other cards' wo_b rows into c.ao (R10: one launch)
-        int js[2], nj = 0;
-        for (int j = 0; j < 3; j++)
+        int js[NCMAX - 1], nj = 0;   // [dsv4-nc4]
+        for (int j = 0; j < NC; j++)
             if (j != oi) js[nj++] = j;
         const Layer::AShare &B0 = W.ash[js[0]], &B1 = W.ash[js[1]];
-        xpull2(c, xseg({{c.ao + B0.n0, D, B0.nn, 0, -1}}), c.rx3 + (size_t)js[0] * MAXR * X3W,
-               xseg({{c.ao + B1.n0, D, B1.nn, 0, -1}}), c.rx3 + (size_t)js[1] * MAXR * X3W, n, tag + 2);
+        XSeg u0 = xseg({{c.ao + B0.n0, D, B0.nn, 0, -1}}), u1 = xseg({{c.ao + B1.n0, D, B1.nn, 0, -1}}), u2{};
+        if (nj > 2) u2 = xseg({{c.ao + W.ash[js[2]].n0, D, W.ash[js[2]].nn, 0, -1}});
+        xpull2(c, u0, c.rx3 + (size_t)js[0] * MAXR * X3W, u1, c.rx3 + (size_t)js[1] * MAXR * X3W, n, tag + 2,
+               nj > 2 ? &u2 : nullptr, nj > 2 ? c.rx3 + (size_t)js[2] * MAXR * X3W : nullptr);
     }
 }
 // [dsv4-rel2-p1] (see kv_bytes)
@@ -7348,10 +7358,10 @@ static bool pfas_ok(Engine* E, const Layer& W, int n) {
     if (E_pfas_off || !E->asplit || E->hostx || W.dspark || n < E_pfas_min || n > 64 * 512 || !E->o.attn_tc || E_attn2_off ||
         E->cards.size() != 3)   // (review pf4 M1: not in the no-P2P host-exchange mode)
         return false;
-    for (int j = 0; j < 3; j++) {
+    for (int j = 0; j < (int)E->cards.size(); j++) {   // [dsv4-nc4]
         const Layer::AShare& A = W.ash[j];
         if (!A.wq_b.sq || !A.wo_a.sq || !A.wo_b.sq || !E->cards[j].big) return false;
-        if (A.ng * AT_HG != (j == W.card ? 16 : 24)) return false;   // the k_attn_tc3 instances
+        if (A.ng * AT_HG != 16 && A.ng * AT_HG != 24) return false;   // the k_attn_tc3 instances ([dsv4-nc4] 4 卡每卡都是 16 头)
     }
     for (auto& k : E->cards) {
         if (k.as_init) continue;
@@ -7384,7 +7394,7 @@ static bool pfas_ok(Engine* E, const Layer& W, int n) {
     const Card& co = E->cards[W.card];
     const int slq = std::max<int>(32, (int)std::min<size_t>(NH * HD, co.deq_elems / QLR) / 32 * 32);
     const int slb = std::max<int>(32, (int)std::min<size_t>(D, co.deq_elems / (OG * OLR)) / 32 * 32);
-    for (int j = 0; j < 3 && ok; j++) {
+    for (int j = 0; j < (int)E->cards.size() && ok; j++) {   // [dsv4-nc4]
         Card& k = E->cards[j];
         DevGuard dg(k.dev);
         const Layer::AShare& A = W.ash[j];
@@ -7406,7 +7416,7 @@ static bool pfwob_ok(Engine* E, const Layer& W, int n) {
     Card& c = E->cards[W.card];
     // review pf14 L1: Q8_0 shares, and the staging scales sized for them (GGUF mode)
     if (!c.stg_w[2] || !c.stg_s[2] || E->o.gguf_model.empty()) return false;
-    for (int j = 0; j < 3; j++)
+    for (int j = 0; j < (int)E->cards.size(); j++)   // [dsv4-nc4]
         if (!W.ash[j].wo_b.sq) return false;
     static std::map<std::pair<int, int>, bool> okn;
     auto f = okn.find({n, W.card});
@@ -7425,9 +7435,9 @@ static bool pfwob_ok(Engine* E, const Layer& W, int n) {
     return ok;
 }
 static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n, int nsel, int kind, bool pf) {
-    const int oi = W.card, SQ = 512;
+    const int oi = W.card, SQ = 512, NC = (int)E->cards.size();   // [dsv4-nc4]
     const int p0 = std::max(0, s - (WIN - 1));
-    const SrcCache* scs[3] = {};
+    const SrcCache* scs[NCMAX] = {};   // [dsv4-nc4]
     // the unsplit linq's row slices (owner's dequant scratch)
     const int slq = std::max<int>(32, (int)std::min<size_t>(NH * HD, c.deq_elems / QLR) / 32 * 32);
     const int slb = std::max<int>(32, (int)std::min<size_t>(D, c.deq_elems / (OG * OLR)) / 32 * 32);
@@ -7449,7 +7459,7 @@ static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n
         DCK(cudaSetDevice(c.dev));
         DCK(cudaStreamWaitEvent(c.ass, c.ev_as[0], 0));   // after this card's earlier reads of the staging (its stream)
         const int K = OG * OLR;
-        for (int j = 0; j < 3; j++) {
+        for (int j = 0; j < NC; j++) {   // [dsv4-nc4]
             if (j == oi) continue;
             const F8& B = W.ash[j].wo_b;
             DCK(cudaMemcpyPeerAsync(c.stg_w[2] + (size_t)W.ash[j].n0 * K, c.dev, B.w, E->cards[j].dev, (size_t)B.N * K, c.ass));
@@ -7459,7 +7469,7 @@ static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n
         DCK(cudaEventRecord(c.ev_as[2], c.ass));
         if (c.stg_l != l) c.stg_l = -1;   // the staging no longer holds another layer's full matrices
     }
-    for (int j = 0; j < 3; j++) {
+    for (int j = 0; j < NC; j++) {   // [dsv4-nc4]
         Card& k = E->cards[j];
         scs[j] = W.ratio ? &k.src[src_index(kv_src_of(l))] : nullptr;
         if (j == oi) continue;
@@ -7492,10 +7502,10 @@ static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n
             k.sel_tag = tag;
         }
     }
-    int ord[3] = {-1, -1, oi}, no = 0;   // the other cards first (theirs is the larger share)
-    for (int j = 0; j < 3; j++)
+    int ord[NCMAX] = {-1, -1, -1, oi}, no = 0;   // the other cards first (theirs is the larger share)
+    for (int j = 0; j < NC; j++)
         if (j != oi) ord[no++] = j;
-    for (int jj = 0; jj < 3; jj++) {
+    for (int jj = 0; jj < NC; jj++) {   // [dsv4-nc4]
         const int j = ord[jj];
         Card& k = E->cards[j];
         DevGuard dg(k.dev);
@@ -7554,7 +7564,7 @@ static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n
         DCK(cudaSetDevice(c.dev));
         for (int b = 0; b < nb; b++) {
             const int b0 = b * SQ, m = std::min(SQ, n - b0);
-            for (int i = 0; i < 3; i++) {
+            for (int i = 0; i < NC; i++) {
                 if (i == oi) continue;
                 const Layer::AShare& B = W.ash[i];
                 DCK(cudaStreamWaitEvent(c.ass, E->cards[i].ev_ab[3 * b], 0));
@@ -7565,7 +7575,7 @@ static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n
             DCK(cudaEventRecord(c.ev_ab[3 * b + 1], c.ass));
         }
         if (pf) pf_rec(E, W.card, 0, c.st, l, PK_WOA);
-        for (int j = 0; j < 3; j++) {   // a helper's o2 columns stay until the owner pulled them (k.xb is reused after)
+        for (int j = 0; j < NC; j++) {   // a helper's o2 columns stay until the owner pulled them (k.xb is reused after)
             if (j == oi) continue;
             Card& k = E->cards[j];
             DevGuard dg(k.dev);
@@ -7576,7 +7586,7 @@ static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n
         // the full wo_b bf16 over the owner's dead q / o (its share is done on this stream): own rows from its share first,
         // then the helpers' rows from the staging (review pf14 L5: the dequant overlaps the staging / X1 tails)
         bf16* wd = (bf16*)c.phase;
-        for (int jj = 0; jj < 3; jj++) {
+        for (int jj = 0; jj < NC; jj++) {
             const int j = jj == 0 ? oi : ord[jj - 1];
             const Layer::AShare& A = W.ash[j];
             if (jj == 1) DCK(cudaStreamWaitEvent(c.st, c.ev_as[2], 0));   // the helpers' rows landed
@@ -7584,7 +7594,7 @@ static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n
             const __half* sq = j == oi ? A.wo_b.sq : (const __half*)c.stg_s[2] + (size_t)A.n0 * (K / 32);
             k_deq_q8<<<cdiv((size_t)A.nn * K / 2, 256), 256, 0, c.st>>>(w, sq, K, 0, A.nn, wd + (size_t)A.n0 * K);
         }
-        for (int i = 0; i < 3; i++)   // the others' X1 pulls read xqo (c.ao), which wo_b overwrites
+        for (int i = 0; i < NC; i++)   // the others' X1 pulls read xqo (c.ao), which wo_b overwrites
             if (i != oi) DCK(cudaStreamWaitEvent(c.st, E->cards[i].ev_x1[(n - 1) / SQ], 0));
         F8 full = W.ash[oi].wo_b;
         full.N = D;
@@ -7600,13 +7610,13 @@ static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n
     }
     if (!E_pfas1) {   // v2: the exchanges per sub-block on each card's exchange stream, beside the shares / wo_b
         const int nb = (n + SQ - 1) / SQ;
-        for (int jj = 0; jj < 3; jj++) {   // o2 all-gather by sub-block
+        for (int jj = 0; jj < NC; jj++) {   // o2 all-gather by sub-block
             const int j = ord[jj];
             Card& k = E->cards[j];
             DevGuard dg(k.dev);
             for (int b = 0; b < nb; b++) {
                 const int b0 = b * SQ, m = std::min(SQ, n - b0);
-                for (int i = 0; i < 3; i++) {
+                for (int i = 0; i < NC; i++) {
                     if (i == j) continue;
                     const Layer::AShare& B = W.ash[i];
                     DCK(cudaStreamWaitEvent(k.ass, E->cards[i].ev_ab[3 * b], 0));
@@ -7618,13 +7628,13 @@ static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n
             }
         }
         if (pf) pf_rec(E, W.card, 0, c.st, l, PK_WOA);
-        for (int jj = 0; jj < 3; jj++) {   // wo_b by sub-block as its o2 rows arrive
+        for (int jj = 0; jj < NC; jj++) {   // wo_b by sub-block as its o2 rows arrive
             const int j = ord[jj];
             Card& k = E->cards[j];
             DevGuard dg(k.dev);
             const Layer::AShare& A = W.ash[j];
             if (j == oi && x1b)   // [dsv4-pf5-x1b] the others' X1 pulls read xqo (c.ao), which this wo_b overwrites
-                for (int i = 0; i < 3; i++)
+                for (int i = 0; i < NC; i++)
                     if (i != oi) DCK(cudaStreamWaitEvent(k.st, E->cards[i].ev_x1[(n - 1) / SQ], 0));
             pfas_deq(k, A.wo_b, k.deq);   // (after this card's wo_a on its stream)
             for (int b = 0; b < nb; b++) {
@@ -7634,18 +7644,18 @@ static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n
                 DCK(cudaEventRecord(k.ev_ab[3 * b + 2], k.st));
             }
             if (pf && j != oi) pf_rec(E, j, 0, k.st, l, PK_REXP, PK_WOB);
-            for (int i = 0; i < 3; i++)   // the others' pulls of my o2 columns are done before my stream goes on
+            for (int i = 0; i < NC; i++)   // the others' pulls of my o2 columns are done before my stream goes on
                 if (i != j) DCK(cudaStreamWaitEvent(k.st, E->cards[i].ev_ab[3 * (nb - 1) + 1], 0));
         }
         DCK(cudaSetDevice(c.dev));
         // review pf4 H1: the pulls overwrite c.ao, which holds the owner's bf16 qr (xqo) until its last sub-block's wq_b
         DCK(cudaStreamWaitEvent(c.ass, c.ev_as[1], 0));
         if (x1b)   // review pf5 H1: the others' X1 pulls read xqo (c.ao) until their last block; the ao pulls overwrite it
-            for (int i = 0; i < 3; i++)
+            for (int i = 0; i < NC; i++)
                 if (i != oi) DCK(cudaStreamWaitEvent(c.ass, E->cards[i].ev_x1[(n - 1) / SQ], 0));
         for (int b = 0; b < nb; b++) {   // the other cards' wo_b rows into c.ao by sub-block
             const int b0 = b * SQ, m = std::min(SQ, n - b0);
-            for (int j = 0; j < 3; j++) {
+            for (int j = 0; j < NC; j++) {
                 if (j == oi) continue;
                 const Layer::AShare& B = W.ash[j];
                 DCK(cudaStreamWaitEvent(c.ass, E->cards[j].ev_ab[3 * b + 2], 0));
@@ -7659,11 +7669,11 @@ static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n
         return;
     }
     if (pf) pf_rec(E, W.card, 0, c.st, l, PK_ATT);
-    for (int jj = 0; jj < 3; jj++) {   // o2 all-gather (each card pulls the others' columns)
+    for (int jj = 0; jj < NC; jj++) {   // o2 all-gather (each card pulls the others' columns)
         const int j = ord[jj];
         Card& k = E->cards[j];
         DevGuard dg(k.dev);
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < NC; i++) {
             if (i == j) continue;
             const Layer::AShare& B = W.ash[i];
             DCK(cudaStreamWaitEvent(k.st, E->cards[i].ev_as[1], 0));
@@ -7673,7 +7683,7 @@ static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n
         DCK(cudaEventRecord(k.ev_as[2], k.st));
     }
     if (pf) pf_rec(E, W.card, 0, c.st, l, PK_WOA);
-    for (int jj = 0; jj < 3; jj++) {
+    for (int jj = 0; jj < NC; jj++) {
         const int j = ord[jj];
         Card& k = E->cards[j];
         DevGuard dg(k.dev);
@@ -7683,12 +7693,12 @@ static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n
             const int m = std::min(SQ, n - b0);
             pfas_gemm(k, A.wo_b, k.deq, A.n0, D, slb, k.xb + (size_t)b0 * OG * OLR, OG * OLR, m, k.ao + (size_t)b0 * D, D);
         }
-        for (int i = 0; i < 3; i++)   // the others' pulls of my o2 columns are done before my stream goes on
+        for (int i = 0; i < NC; i++)   // the others' pulls of my o2 columns are done before my stream goes on
             if (i != j) DCK(cudaStreamWaitEvent(k.st, E->cards[i].ev_as[2], 0));
         DCK(cudaEventRecord(k.ev_as[3], k.st));
     }
     DCK(cudaSetDevice(c.dev));
-    for (int j = 0; j < 3; j++) {
+    for (int j = 0; j < NC; j++) {
         if (j == oi) continue;
         const Layer::AShare& B = W.ash[j];
         DCK(cudaStreamWaitEvent(c.st, E->cards[j].ev_as[3], 0));
