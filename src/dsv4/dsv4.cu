@@ -6964,21 +6964,24 @@ static void xseg_add(XSeg& g, void* p, int ld, int w, int nr) {
     g.tot += w;
     g.wpr = (g.tot + 2) / 3;
 }
-static void xpush(Card& c, const XSeg& g, int n, uint4* d0, uint4* d1, unsigned tag) {
-    k_xpush<<<cdiv((size_t)n * g.wpr, 128), 128, 0, c.st>>>(g, n, d0, d1, tag);
+static void xpush(Card& c, const XSeg& g, int n, uint4* d0, uint4* d1, unsigned tag, uint4* d2 = nullptr) {   // [dsv4-nc4]
+    k_xpush<<<cdiv((size_t)n * g.wpr, 128), 128, 0, c.st>>>(g, n, d0, d1, d2, tag);
 }
 static void xpull(Card& c, const XSeg& g, int n, const uint4* src, unsigned tag) {
     k_xpull<<<cdiv((size_t)n * g.wpr, 128), 128, 0, c.st>>>(g, n, src, tag);
 }
 static bool E_xp2_off = getenv("DSV4_NOXPULL2") != nullptr;   // R10: one launch for the two peers' pulls
-static void xpull2(Card& c, const XSeg& g1, const uint4* s1, const XSeg& g2, const uint4* s2, int n, unsigned tag) {
+static void xpull2(Card& c, const XSeg& g1, const uint4* s1, const XSeg& g2, const uint4* s2, int n, unsigned tag,
+                   const XSeg* g3 = nullptr, const uint4* s3 = nullptr) {   // [dsv4-nc4] 第三个 peer 可选（4 卡）
     if (E_xp2_off) {
         xpull(c, g1, n, s1, tag);
         xpull(c, g2, n, s2, tag);
+        if (g3 && s3) xpull(c, *g3, n, s3, tag);
         return;
     }
-    const unsigned nb1 = cdiv((size_t)n * g1.wpr, 128), nb2 = cdiv((size_t)n * g2.wpr, 128);
-    k_xpull2<<<nb1 + nb2, 128, 0, c.st>>>(g1, s1, g2, s2, n, (int)nb1, tag);
+    const unsigned nb1 = cdiv((size_t)n * g1.wpr, 128), nb2 = cdiv((size_t)n * g2.wpr, 128),
+                   nb3 = (g3 && s3) ? cdiv((size_t)n * g3->wpr, 128) : 0;
+    k_xpull2<<<nb1 + nb2 + nb3, 128, 0, c.st>>>(g1, s1, g2, s2, g3 ? *g3 : g2, s3, n, (int)nb1, (int)(nb1 + nb2), tag);
 }
 // [dsv4-dec2-attl] (review dec2 M1) DSV4_NOATTL=1: the R10 attention kernel k_attn_o (same values)
 static const bool E_attl_off = getenv("DSV4_NOATTL") != nullptr;
