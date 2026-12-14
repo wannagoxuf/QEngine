@@ -3646,60 +3646,70 @@ Engine* create(const Options& opt) {
         std::vector<double> pre(NL + 1, 0);
         for (int l = 0; l < NL; l++) pre[l + 1] = pre[l] + lb[l];
         double best = -1e30;
-        int ba = 1, bb = 2;
+        // [dsv4-nc4] 层切分推广到 NC-1 个切点 bc[1..NC-1]（bc[0]=0、bc[NC]=NL；原 3643 的 ba/bb 就是 bc[1]/bc[2]）
+        int bc[NCMAX + 1];
+        for (int k = 0; k <= NC; k++) bc[k] = k * NL / NC;
         const bool per_layer = pre[NL] - std::accumulate(lb0.begin(), lb0.end(), 0.0) < 1e9;   // must-resident < 1 GB
         // review r8 M1: the attention-split correction of a card holding L layers (owner share 32.7 MB of the 117.4 MB the
         // estimate counts per own layer, 42.3 MB of every other layer, + 124 MB staging and rings)
         auto acorr = [&](int L) { return E->asplit ? 124e6 + 42.3e6 * (NL - L) - (117.4e6 - 32.7e6) * L : 0.0; };
-        auto search = [&] {   // DSpark: its target layers 37..39 must sit on the last card (y <= DS_T0)
-            best = -1e30;
-            for (int x = 1; x < NL - 1; x++)
-                for (int y = x + 1; y < (o.dspark ? DS_T0 + 1 : NL); y++) {
-                    const double c0 = cap[0] - acorr(x), c1 = cap[1] - acorr(y - x), c2 = cap[2] - acorr(NL - y);
-                    double m = std::min({c0 - pre[x], c1 - (pre[y] - pre[x]), c2 - (pre[NL] - pre[y])});
-                    if (per_layer)   // no must-resident set (every expert has a host copy): the pools are per layer,
-                        m = std::min({(c0 - pre[x]) / x, (c1 - (pre[y] - pre[x])) / (y - x),   // so balance
-                                      (c2 - (pre[NL] - pre[y])) / (NL - y)});                    // slots per layer (R7-6)
-                    if (m > best) {
-                        best = m;
-                        ba = x;
-                        bb = y;
-                    }
-                }
+        auto eval_cut = [&](const int* cc) {   // [dsv4-nc4] 一组切点的最小 spare（NC=3 时与原 c0/c1/c2 逐项相同）
+            double m = 1e30;
+            for (int k = 0; k < NC; k++) {
+                const int L = cc[k + 1] - cc[k];
+                const double s = cap[k] - acorr(L) - (pre[cc[k + 1]] - pre[cc[k]]);
+                m = std::min(m, per_layer ? s / L : s);
+            }
+            return m;
         };
-        search();
+        // [dsv4-nc4] 穷举 NC-1 个切点：每段至少 1 层，DSpark 时最后一个切点 <= DS_T0（target layers 留在最后一卡）。
+        // 扫描顺序与原来的双层循环一致（前段先小后大），NC=3 的解与原实现逐位相同；NC=4 是 C(39,3)≈9.9k 次，可忽略。
+        int cl[NCMAX + 1];
+        cl[0] = 0;
+        auto rec = [&](auto&& self, int k, int from) -> void {
+            const int hi_last = o.dspark ? DS_T0 : NL - 1;   // 每次现算：DSpark 关掉后范围要放开（同原 search()）
+            const int to = k == NC - 1 ? hi_last : NL - (NC - k);
+            for (int x = from; x <= to; x++) {
+                cl[k] = x;
+                if (k == NC - 1) {
+                    cl[NC] = NL;
+                    const double m = eval_cut(cl);
+                    if (m > best) { best = m; for (int t = 1; t < NC; t++) bc[t] = cl[t]; }
+                } else self(self, k + 1, x + 1);
+            }
+        };
+        rec(rec, 1, 1);   // [dsv4-nc4] 原 search()
         auto take_placement = [&] {   // the earlier run's split too (review M3: same layout across restarts)
             if (o.placement_in.empty()) return;
             Json pj = Json::parse(rd_file(o.placement_in));
-            if (pj.has("split")) {
-                ba = (int)pj["split"][0].i();
-                bb = (int)pj["split"][1].i();
-                best = std::min({cap[0] - acorr(ba) - pre[ba], cap[1] - acorr(bb - ba) - (pre[bb] - pre[ba]),
-                                 cap[2] - acorr(NL - bb) - (pre[NL] - pre[bb])});
+            // [dsv4-nc4] split 现在是 NC-1 个切点；卡数与文件不符（含旧的 2 元组配 4 卡）就忽略、自己再搜一遍
+            if (pj.has("split") && pj["split"].arr.size() == (size_t)(NC - 1)) {
+                for (int k = 1; k < NC; k++) bc[k] = (int)pj["split"][k - 1].i();
+                bc[0] = 0;
+                bc[NC] = NL;
+                best = eval_cut(bc);
             }
         };
         take_placement();
         double ne_last = 0;
-        for (int l = bb; l < NL; l++) ne_last += lb0[l];
+        for (int l = bc[NC - 1]; l < NL; l++) ne_last += lb0[l];
         // review r6 M4 / r7 M5: the drafter leaves the last card less than 1 GB for expert slots beyond its non-expert
         // layers (must-resident experts may degrade to the lane, the drafter may not), or a loaded split puts a DSpark
         // target layer (37..39) off the last card: the model runs, DSpark off
-        if (o.dspark && (cap[NC - 1] - acorr(NL - bb) - ne_last < 1e9 || bb > DS_T0)) {
+        if (o.dspark && (cap[NC - 1] - acorr(NL - bc[NC - 1]) - ne_last < 1e9 || bc[NC - 1] > DS_T0)) {   // [dsv4-nc4]
             logf_("warning: DSpark needs %.2f GB on card %d that is not there (left for experts %.2f GB, split at %d): DSpark off\n",
-                  dspark_bytes(o) / 1e9, NC - 1, (cap[NC - 1] - ne_last) / 1e9, bb);
+                  dspark_bytes(o) / 1e9, NC - 1, (cap[NC - 1] - ne_last) / 1e9, bc[NC - 1]);
             E->o.dspark = 0;
             cap[NC - 1] += dspark_bytes(o);
-            search();
+            best = -1e30;
+            rec(rec, 1, 1);   // [dsv4-nc4] DSpark 关掉后重搜（原 search()）
             take_placement();
         }
-        E->cards[0].l0 = 0;
-        E->cards[0].l1 = E->cards[1].l0 = ba;
-        E->cards[1].l1 = E->cards[2].l0 = bb;
-        E->cards[2].l1 = NL;
+        for (int k = 0; k < NC; k++) { E->cards[k].l0 = bc[k]; E->cards[k].l1 = bc[k + 1]; }   // [dsv4-nc4] 原 cards[0..2] 手赋
         for (int k = 0; k < NC; k++) {
             Card& c = E->cards[k];
             for (int l = c.l0; l < c.l1; l++) E->L[l].card = k;
-            double ld = (k == 0 ? pre[ba] : k == 1 ? pre[bb] - pre[ba] : pre[NL] - pre[bb]);
+            double ld = pre[bc[k + 1]] - pre[bc[k]];   // [dsv4-nc4]
             logf_("card %d: layers %d..%d, free %.2f GB, planned non-expert + must-resident %.2f GB, spare %.2f GB\n",
                   k, c.l0, c.l1 - 1, cap[k] / 1e9, ld / 1e9, (cap[k] - ld) / 1e9);
         }
@@ -5268,7 +5278,11 @@ Engine* create(const Options& opt) {
                        l, e);
         if (!o.placement_out.empty()) {
             FILE* f = fopen(o.placement_out.c_str(), "w");
-            fprintf(f, "{\"split\": [%d, %d], \"resident\": [", E->cards[0].l1, E->cards[1].l1);
+            {   // [dsv4-nc4] split 数组写成 NC-1 个切点（原来只有 0/1 两卡的 l1）
+                std::string ss;
+                for (int k = 0; k + 1 < (int)E->cards.size(); k++) ss += (k ? ", " : "") + std::to_string(E->cards[k].l1);
+                fprintf(f, "{\"split\": [%s], \"resident\": [", ss.c_str());
+            }
             for (int l = 0; l < NL; l++) {
                 fprintf(f, "%s[", l ? ", " : "");
                 bool first = true;
