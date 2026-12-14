@@ -2847,7 +2847,7 @@ static void emb_row(const Engine* E, int t, bf16* dst) {
 // allocates its workspace), never inside a prefill; 3 cards (distributed prefill) only. Review pf8 M1: a failure (VRAM)
 // leaves them unset and the prefill keeps one stream
 static void ovl_init(Engine* E) {
-    if (E->cards.size() != 3 || E->o.chunk <= MAXR || !E->o.pdist || !E->asplit) return;
+    if (E->cards.size() < 2 || E->o.chunk <= MAXR || !E->o.pdist || !E->asplit) return;
     for (auto& c : E->cards) {
         DevGuard dg(c.dev);
         if (c.sxc) continue;
@@ -3224,7 +3224,7 @@ Engine* create(const Options& opt) {
     g_pfxa_bytes = 0;
     // review pf12 M1: only where the prefetch can run (pfx_on's static conditions); E_pfx_max = DSV4_PFX_MAX > 0
     const bool pfx_can = !getenv("DSV4_NOPFX") && !(getenv("DSV4_PFX_MAX") && atoi(getenv("DSV4_PFX_MAX")) <= 0) &&
-                         o.pdist && E->asplit && E->cards.size() == 3 && !E->hostx && !getenv("DSV4_NOLB") &&
+                         o.pdist && E->asplit && E->cards.size() >= 2 && !E->hostx && !getenv("DSV4_NOLB") &&
                          !getenv("DSV4_PDCHK");
     if (E->gborrow && E->gg && E_pfxb_n > 0 && pfx_can) {   // [dsv4-pf12-pfxb]
         size_t mx = 0;
@@ -5435,7 +5435,7 @@ Engine* create(const Options& opt) {
         // measured the mix slower (verify passes' lane +12-30 %, unexplained)
         E->graph = getenv("DSV4_NOGRAPH") == nullptr && E->enq_thread && E->eg_nvme &&
                    (!E->dspark || getenv("DSV4_DSGRAPH") != nullptr) && o.dump.empty() &&
-                   E->asplit && E->cards.size() == 3;
+                   E->asplit && E->cards.size() >= 2;
         if (getenv("DSV4_NOGRAPH") == nullptr && !E->graph)
             logf_("step graph off (needs the enqueue thread, NVMe Engram rows, the attention split over the cards)\n");
         if (E->graph) logf_("decode step as one CUDA graph over the cards (captured one step ahead)\n");
@@ -5486,7 +5486,7 @@ Engine* create(const Options& opt) {
           getenv("DSV4_CPU_ISA") ? " (DSV4_CPU_ISA)" : "");
     // [dsv4-pf2-cpu]: workers on the lane's CPUs 1 .. t - 1 (idle during a prefill; they block between runs: review cpu
     // H1), DSV4_CPUPF_SMT=1: + their siblings; only where moe_prefill can use them (distributed prefill on 3 cards)
-    if (pfcpu_on(E) && o.pdist && E->asplit && E->cards.size() == 3 && o.chunk > MAXR) {
+    if (pfcpu_on(E) && o.pdist && E->asplit && E->cards.size() >= 2 && o.chunk > MAXR) {
         const int t = o.cpu_threads, np = (int)sysconf(_SC_NPROCESSORS_ONLN);
         std::vector<int> cpus;
         for (int k = 1; k < t && k < np; k++) cpus.push_back(k);
@@ -7356,7 +7356,7 @@ static bool pfas_gemm(Card& k, const F8& Wsh, const bf16* wd, int grow0, int Nfu
 }
 static bool pfas_ok(Engine* E, const Layer& W, int n) {
     if (E_pfas_off || !E->asplit || E->hostx || W.dspark || n < E_pfas_min || n > 64 * 512 || !E->o.attn_tc || E_attn2_off ||
-        E->cards.size() != 3)   // (review pf4 M1: not in the no-P2P host-exchange mode)
+        E->cards.size() < 2)   // (review pf4 M1: not in the no-P2P host-exchange mode)
         return false;
     for (int j = 0; j < (int)E->cards.size(); j++) {   // [dsv4-nc4]
         const Layer::AShare& A = W.ash[j];
@@ -8076,7 +8076,7 @@ __global__ void k_pfx_count(const int* ids, int m, int* cnt) {
     if (t < m) atomicAdd(cnt + ids[t], 1);
 }
 static bool pfx_on(const Engine* E, int n) {   // [dsv4-pf12-pfxb]: above PFX_NMAX only with the borrowed arena
-    return !E_pfx_off && E_pfx_max > 0 && n > MAXR && (n <= E_pfx_nmax || E->cards[0].pfa) && E->o.pdist && E->asplit && E->cards.size() == 3 &&
+    return !E_pfx_off && E_pfx_max > 0 && n > MAXR && (n <= E_pfx_nmax || E->cards[0].pfa) && E->o.pdist && E->asplit && E->cards.size() >= 2 &&
            !E->hostx && !E_lb_off && E->cards[0].big && !getenv("DSV4_PDCHK");
 }
 static uint8_t* pfx_slot(Card& k, size_t xb, int j) {   // [dsv4-pf12-pfxb]: slots past pf_np in the borrowed arena
@@ -8248,7 +8248,7 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
         if (k.xb_n * 2 < pkb + (size_t)n * D * 2 + 512) return nullptr;
         return (uint8_t*)(((uintptr_t)k.xb + k.xb_n * 2 - pkb) & ~(uintptr_t)255);
     };
-    const bool xqh = E->o.pdist && E->asplit && E->cards.size() == 3 && !E->hostx && !E_xqh_off && !getenv("DSV4_PDCHK") &&
+    const bool xqh = E->o.pdist && E->asplit && E->cards.size() >= 2 && !E->hostx && !E_xqh_off && !getenv("DSV4_PDCHK") &&
                      std::all_of(E->cards.begin(), E->cards.end(), [&](Card& k) { return xb_tail(k) != nullptr; });
     uint8_t* opk = xqh ? xb_tail(c) : nullptr;
     // pushed early from the owner (beside the shared expert) for chunks of >= DSV4_XQH_PUSH_MIN rows (default 4096; 10K
@@ -8262,7 +8262,7 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
     // (a chunk of < DSV4_CPUPF_MINN rows, default 512, keeps every expert on the GPUs: an 18-token prompt ran +23 ms with
     // the CPU path, each expert being one worker's ~2-3 ms)
     static const int cpu_minn = getenv("DSV4_CPUPF_MINN") ? atoi(getenv("DSV4_CPUPF_MINN")) : 512;
-    const bool cpu_l = E->pfcpu.started() && E->o.pdist && E->asplit && E->cards.size() == 3 && n <= E->o.chunk && n >= cpu_minn &&
+    const bool cpu_l = E->pfcpu.started() && E->o.pdist && E->asplit && E->cards.size() >= 2 && n <= E->o.chunk && n >= cpu_minn &&
                        !getenv("DSV4_PDCHK");   // [dsv4-pf2-cpu]
     if (cpu_l || xqh) {   // xq to the host beside the shared expert (its own stream: st does not wait for the D2H)
         if (!c.cxs) {
@@ -8407,7 +8407,7 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
     const int NC = (int)E->cards.size();
     // [dsv4-rel-hostx]: without P2P a remote card's result rows go through a pinned mapped host buffer (D2H by that card,
     // read in place by the owner's scatter-add)
-    const bool pd = E->o.pdist && E->asplit && NC == 3;
+    const bool pd = E->o.pdist && E->asplit && NC >= 3;
     static const bool pdchk = getenv("DSV4_PDCHK") != nullptr;   // check: the owner computes all, remote results compared
     std::vector<int> asg(order.size(), W.card);
     if (pd && E_lb_off) {
