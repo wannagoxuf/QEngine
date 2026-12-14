@@ -6755,8 +6755,9 @@ static void compressor(Engine* E, Card& c, const Layer& W, int l, int s, int n) 
         if (via_x1) break;   // review r10 M2: in attn_split's X1
         if (o2.dev == c.dev || (o2.l1 <= l && !E->asplit)) continue;   // R8 split: every card attends
         // (UVA copies over P2P: capturable in the decode step graph, R10)
-        if (bc_stg) {   // [dsv4-nc4-lazyhostx] v3：H2D 必须在对端自己的 stream 上（dst=对端 VMM 属对端设备），
-            //            先等本卡 D2H 事件；对端后续 attention kernel 同 stream，顺序天然正确
+        if (bc_stg) {   // [dsv4-nc4-lazyhostx] v4：提交到对端 o2.st 前必须切到对端上下文（stream 属于
+            //            current device；v3 的 invalid argument 即由此）；跨设备 event wait/record 合法
+            DevGuard dg_bc(o2.dev);
             DCK(cudaStreamWaitEvent(o2.st, c.bcast_ev_d2h, 0));
             DCK(cudaMemcpyAsync(o2.src[si].ckv + (size_t)g0 * HD, bc_buf, (size_t)ng * HD * 2,
                                 cudaMemcpyHostToDevice, o2.st));
