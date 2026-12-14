@@ -3141,8 +3141,14 @@ Engine* create(const Options& opt) {
     int ndev = 0;
     DCK(cudaGetDeviceCount(&ndev));
     DCHECK(ndev >= 3, "need 3 GPUs, have %d", ndev);
-    const int NC = 3;
+    // [dsv4-nc4] 卡数入口（原 3144 写死 3）：NC = min(NCMAX, 可见卡数)，DSV4_NC 强制 3 或 4。
+    // 仍要求 >= 3：预填充的分片注意力核只实例化了每卡 16 / 24 头两档（见 pfas_ok），2 卡无对应核。
+    int ncreq = NCMAX;
+    if (const char* s = getenv("DSV4_NC")) ncreq = std::max(3, std::min(NCMAX, atoi(s)));
+    const int NC = std::min(ncreq, std::min(ndev, NCMAX));
+    DCHECK(NC >= 3 && NC <= NCMAX, "dsv4 runs on 3..%d cards, %d asked with %d visible", NCMAX, ncreq, ndev);
     E->cards.resize(NC);
+    logf_("cards: %d of %d visible%s\n", NC, ndev, getenv("DSV4_NC") ? " (DSV4_NC)" : "");
     const size_t XB = expert_bytes(XF_FP4);
     std::vector<double> lb(NL), lb0(NL);   // lb0: non-expert part only
     for (int l = 0; l < NL; l++) {
@@ -3189,7 +3195,7 @@ Engine* create(const Options& opt) {
             }
         E->asplit = all && !p2p_fail;
         // (GGUF pool mode only: its splits exchange through LL12 receive words and staged copies alone)
-        E->hostx = !E->asplit && NC == 3 && !o.gguf_dir.empty() && !getenv("DSV4_NOHOSTX");
+        E->hostx = !E->asplit && NC >= 3 && !o.gguf_dir.empty() && !getenv("DSV4_NOHOSTX");
         if (E->hostx) E->asplit = true;
         if (E->hostx && !getenv("DSV4_NOLLGATE")) {   // [dsv4-rel-pollbo]: one poller per block on host words
             const int one = 1;
@@ -3198,19 +3204,19 @@ Engine* create(const Options& opt) {
                 DCK(cudaMemcpyToSymbol(c_llgate, &one, sizeof one));
             }
         }
-        logf_(all && !p2p_fail ? "attention split over the 3 cards (P2P)\n"
-              : E->hostx ? "no P2P between every pair of cards: attention split over the 3 cards through host memory\n"
-                         : "warning: no P2P between every pair of cards: attention split off\n");
+        if (all && !p2p_fail) logf_("attention split over the %d cards (P2P)\n", NC);   // [dsv4-nc4]
+        else if (E->hostx) logf_("no P2P between every pair of cards: attention split over the %d cards through host memory\n", NC);
+        else logf_("warning: no P2P between every pair of cards: attention split off\n");
     }
     // R9 expert split: needs the P2P stores of the attention split; the cb3 tiers (dynamic cb3 pool, static band) stay
     // on the owner card, so it is off with them
     E->xsplit = o.xsplit && E->asplit && !o.band_cb3 && (E->dyn_fp4 || !o.dyn);
     if (o.xsplit && !E->xsplit) logf_("expert split off (needs P2P, FP4 dynamic tier or --dyn 0, no --band-cb3)\n");
-    if (E->xsplit) logf_("hot experts of every layer split over the 3 cards (P2P)\n");
+    if (E->xsplit) logf_("hot experts of every layer split over the %d cards (P2P)\n", NC);
     // R16: the non-FP4 pool (M23 / GGUF packs: every expert has a host copy) spread over the 3 cards, each card running its
     // own pool experts of every layer on a copy of x / ids / w (the R9 X4 / X5 exchanges); results added in routing order
     E->psplit = !E->xsplit && E->asplit && o.dyn && !E->dyn_fp4 && E->pfmt != XF_CB3 && !o.band_cb3 && !getenv("DSV4_NOPSPLIT");
-    if (E->psplit) logf_("pool experts of every layer split over the 3 cards (P2P)\n");
+    if (E->psplit) logf_("pool experts of every layer split over the %d cards (P2P)\n", NC);
     E->borrow = o.borrow && E->xsplit && E->dyn_fp4;
     // R19 [dsv4-r19-pool]: the split M23 / GGUF pool lends its tail to long prefills (every expert has a host copy)
     E->gborrow = o.borrow && !E->borrow && E->psplit && !getenv("DSV4_NOGBORROW");
@@ -5405,7 +5411,7 @@ Engine* create(const Options& opt) {
                    (!E->dspark || getenv("DSV4_DSGRAPH") != nullptr) && o.dump.empty() &&
                    E->asplit && E->cards.size() == 3;
         if (getenv("DSV4_NOGRAPH") == nullptr && !E->graph)
-            logf_("step graph off (needs the enqueue thread, NVMe Engram rows, the attention split over 3 cards)\n");
+            logf_("step graph off (needs the enqueue thread, NVMe Engram rows, the attention split over the cards)\n");
         if (E->graph) logf_("decode step as one CUDA graph over the cards (captured one step ahead)\n");
         E->graph_cfg = E->graph;
         DCK(cudaHostAlloc((void**)&E->h_tok, 64, cudaHostAllocPortable));
