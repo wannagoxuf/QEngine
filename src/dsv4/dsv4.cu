@@ -9923,11 +9923,11 @@ static void moe_decode(Engine* E, Card& c, Layer& W, int l, int R) {
     const int* dls = E->psplit ? W.d_dls[W.card] : W.d_dslot;   // R16: the owner's pool table (local slot indices)
     if (E->xsplit || E->psplit) {   // R9: x / ids / w to the other cards first (their experts start ~5 us later)
         XSeg g4 = xseg({{xq, D, D, 0, -1}, {rids, TOPK, TOPK, 0, -1}, {rw, TOPK, TOPK, 0, -1}});
-        uint4* dst[2] = {};
+        uint4* dst[NCMAX - 1] = {};   // [dsv4-nc4]
         int nd = 0;
         for (int j = 0; j < (int)E->cards.size(); j++)
             if (j != W.card) dst[nd++] = E->cards[j].rx4;
-        xpush(c, g4, R, dst[0], dst[1], xtag);
+        xpush(c, g4, R, dst[0], dst[1], xtag, nd > 2 ? dst[2] : nullptr);
     }
     if (shs) {
         DCK(cudaEventRecord(c.ev_s0, st));
@@ -10020,10 +10020,10 @@ static void moe_decode(Engine* E, Card& c, Layer& W, int l, int R) {
     if (shs) DCK(cudaStreamWaitEvent(st, c.ev_s1, 0));
     else shared_expert(st);
     if (E->xsplit || E->psplit) {   // R9: the other cards' choice rows into d_yx (their rows here are zero: not in this card's table)
-        int sd[2] = {-1, -1}, ns = 0;
+        int sd[NCMAX - 1] = {-1, -1, -1}, ns = 0;   // [dsv4-nc4]
         for (int j = 0; j < (int)E->cards.size(); j++)
             if (j != W.card) sd[ns++] = j;
-        k_ypull<<<R * TOPK, 256, 0, st>>>(c.rx5, c.rx5h, MAXR * TOPK, sd[0], sd[1], xtag + 1, c.d_yx);
+        k_ypull<<<R * TOPK, 256, 0, st>>>(c.rx5, c.rx5h, MAXR * TOPK, sd[0], sd[1], ns > 2 ? sd[2] : -1, xtag + 1, c.d_yx);
     }
     if (R <= MAXR) PP(l, 9, st);
     if (early) DCK(cudaStreamWaitEvent(st, c.ev_e1, 0));   // c.x and the side stream's buffers are reused next layer
@@ -10973,8 +10973,9 @@ static void cap_step(Engine* E, int s, bool async) {
         if (E->hsplit) {
             // (R10-9: plain remote logits stores + a flag were not ordered over PCIe: a stale slice now and then; each peer
             // reduces its slice to (max, index) and sends one LL12 word instead)
-            DCHECK(NC == 3, "graph head split needs 3 cards");
-            xpush(c, xseg({{xx, D, D, 0, -1}}), 1, E->cards[0].rxx, E->cards[1].rxx, tag);
+            DCHECK(NC >= 3 && NC <= NCMAX, "graph head split needs 3..%d cards", NCMAX);   // [dsv4-nc4]
+            xpush(c, xseg({{xx, D, D, 0, -1}}), 1, E->cards[0].rxx, last > 1 ? E->cards[1].rxx : nullptr, tag,   // [dsv4-nc4]
+                last > 2 ? E->cards[2].rxx : nullptr);
             for (int k = 0; k < last; k++) {
                 Card& pk = E->cards[k];
                 DevGuard dg(pk.dev);
@@ -10987,7 +10988,7 @@ static void cap_step(Engine* E, int s, bool async) {
             const int N = V - E->hr[last];
             if (E->head_qk[last].sq) linq(c, E->head_qk[last], xx, D, 1, c.d_logits + E->hr[last], V);
             else k_gemv_bf16<1><<<cdiv(N, 8), 256, 0, c.st>>>(E->head_k[last], N, D, xx, D, c.d_logits + E->hr[last], V);
-            k_argmax_comb<<<1, 1024, 0, c.st>>>(c.d_logits, E->hr[last], V, c.rxx + 1, c.rxx + 2, tag + 1, c.d_tok);
+            k_argmax_comb<<<1, 1024, 0, c.st>>>(c.d_logits, E->hr[last], V, c.rxx + 1, c.rxx + 2, NC > 3 ? c.rxx + 3 : nullptr, tag + 1, c.d_tok);   // [dsv4-nc4] 合并 NC-1 个 peer 的字
         } else {
             head_gemv(E, xx, 1);
             k_argmax<<<1, 1024, 0, c.st>>>(c.d_logits, V, c.d_tok);
@@ -12539,7 +12540,7 @@ void seq_res_hostinfo(Engine* E, double* pinned_mb, double* cache_mb, long cnt[3
     if (pinned_mb) *pinned_mb = E->kv_pinned / 1e6;
     if (cache_mb) *cache_mb = E->kvfree_b / 1e6;
     if (cnt)
-        for (int i = 0; i < 3; i++) cnt[i] = E->kvh_n[i];
+        for (int i = 0; i < 3; i++) cnt[i] = E->kvh_n[i];   // (3 个计数：reused/pinned/pageable，与卡数无关)
 }
 void seq_res_trim(Engine* E) { kvh_trim(E, 0); }
 void seq_res_info(Engine* E, int* nvram, double* vram_mb, double* host_mb, long cnt[5]) {
