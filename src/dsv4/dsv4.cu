@@ -3847,10 +3847,22 @@ Engine* create(const Options& opt) {
             f.s = ds;
             return f;
         };
-        const int NNr[3] = {1696, 1728, 1696};
+        // [dsv4-nc4] 分片按 NC 生成（原 3844/3855 写死 NNr={1696,1728,1696}、owner 2 组 / 其余 3 组）：
+        //   head 组：owner 拿 floor(OG/NC)，其余 NC-1 张均分剩下的 → NC=3 {2,3,3}（16/24/24 头），NC=4 {2,2,2,2}（16 头/卡）
+        //   wo_b 行：以 32 行（一个 FP8 scale 块，见 rows() 的 nr/32）为单位均分 D，余数给 i==1 → NC=3 {1696,1728,1696}（与今逐位同），NC=4 1280x4
+        int NNr[NCMAX], NGr[NCMAX];
+        {
+            const int u = D / 32, ub = u / NC, ur = u % NC;
+            for (int i = 0; i < NC; i++) NNr[i] = (ub + (i >= 1 && i <= ur ? 1 : 0)) * 32;
+            const int og0 = OG / NC, rest = NC > 1 ? OG - og0 : OG, qg = NC > 1 ? rest / (NC - 1) : OG, rg = NC > 1 ? rest % (NC - 1) : 0;
+            for (int i = 0; i < NC; i++) NGr[i] = i == 0 ? og0 : qg + (i - 1 < rg ? 1 : 0);
+            int srows = 0, sg = 0;
+            for (int i = 0; i < NC; i++) { srows += NNr[i]; sg += NGr[i]; }
+            DCHECK(srows == D && sg == OG, "[dsv4-nc4] attention shares: %d rows / %d groups over %d cards", srows, sg, NC);
+        }
         for (int l = 0; l < NL; l++) {
             Layer& W = E->L[l];
-            int order[3] = {W.card, -1, -1}, q = 1;
+            int order[NCMAX] = {W.card, -1, -1, -1}, q = 1;   // [dsv4-nc4]
             for (int k = 0; k < NC; k++)
                 if (k != W.card) order[q++] = k;
             int g0 = 0, n0 = 0;
@@ -3858,7 +3870,7 @@ Engine* create(const Options& opt) {
                 const int k = order[i];
                 Layer::AShare& A = W.ash[k];
                 A.g0 = g0;
-                A.ng = i == 0 ? 2 : 3;
+                A.ng = NGr[i];   // [dsv4-nc4] 原 i == 0 ? 2 : 3
                 A.n0 = n0;
                 A.nn = NNr[i];
                 g0 += A.ng;
