@@ -1,0 +1,4 @@
+=== cold bench subject=nop2p start 2026-12-14 23:40:01 ===
+[M1-cold-54tok] prompt_n=54 cache_hit_warmup=ok prefill=106.8 tok/s decode=103.47 tok/s ttft=0.511s
+[M2-cold-11.9K] prompt_n=19654 cache_hit_warmup=ok prefill=3367.18 tok/s decode=68.35 tok/s ttft=5.844s
+=== cold bench end ===

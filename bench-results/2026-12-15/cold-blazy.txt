@@ -1,0 +1,4 @@
+=== cold bench subject=blazy start 2026-12-15 00:50:38 ===
+[M1-cold-54tok] prompt_n=52 cache_hit_warmup=ok prefill=111.7 tok/s decode=110.09 tok/s ttft=0.471s
+[M2-cold-11.9K] prompt_n=19652 cache_hit_warmup=ok prefill=3404.47 tok/s decode=78.49 tok/s ttft=5.779s
+=== cold bench end ===

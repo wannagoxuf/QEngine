@@ -1,0 +1,5 @@
+=== m3m4 subject=blazy start 2026-12-15 00:50:54 ===
+[M3-138K] prompt_n=138644 prefill=3734.23 tok/s decode=100.01 tok/s ttft=37.145s wall=37.6s
+[M4-4concurrent] total 800 tok in 0.7s = 1105.65 tok/s total
+    streams=[]
+=== m3m4 end ===

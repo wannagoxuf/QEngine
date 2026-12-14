@@ -1,0 +1,12 @@
+=== nc4 bench subject=nc4fix start 2026-12-14 22:51:39 ===
+health: 200 {"status":"ok"}
+[SMOKE 17+23] content='40' -> PASS
+[M1-decode-short] prompt_n=1 completion=179 prefill=69.99 tok/s decode=101.64 tok/s ttft=0.019s wall=1.8s
+    content[:80]='Phase noise matters for radar timing because it introduces random phase/timing j'
+    greedy_sha=8946256ec8bb9d89
+[M2-prefill-11.9K] prompt_n=1 completion=10 prefill=59.98 tok/s decode=109.25 tok/s ttft=0.023s wall=0.1s
+    content[:80]='DONE-4CARD'
+    greedy_sha=6baa90fd25000192
+=== bench end ===
+GREEDY_M1_SHA=8946256ec8bb9d89
+GREEDY_M2_SHA=6baa90fd25000192 content='DONE-4CARD'

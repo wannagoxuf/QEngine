@@ -1,0 +1,32 @@
+=== needle-1M start 2026-12-14 23:43:10 ===
+units=23800 chars=4641138 (4.43 MB) est_tokens=1047510 nonce=6ccd890bdad4 暗号位置: 1190(5%) / 11900(50%)
+codes: TX-8842 / QZ-6631  max_tokens=512 timeout=900s
+  [monitor 2026-12-14 23:43:10] MemAvailable=290253 MiB  gpu(used,util)=23731, 0 | 23723, 0 | 23557, 0 | 23789, 0
+http connected at +2.8s (status 200)
+  [monitor 2026-12-14 23:43:30] MemAvailable=289746 MiB  gpu(used,util)=23731, 99 | 23723, 21 | 23557, 22 | 23789, 5
+  [monitor 2026-12-14 23:43:50] MemAvailable=288984 MiB  gpu(used,util)=23731, 19 | 23723, 86 | 23557, 10 | 23789, 22
+  [monitor 2026-12-14 23:44:10] MemAvailable=287068 MiB  gpu(used,util)=23731, 10 | 23723, 93 | 23557, 22 | 23789, 23
+  [monitor 2026-12-14 23:44:30] MemAvailable=286241 MiB  gpu(used,util)=23731, 22 | 23723, 88 | 23557, 22 | 23789, 22
+  [monitor 2026-12-14 23:44:50] MemAvailable=285114 MiB  gpu(used,util)=23731, 99 | 23723, 10 | 23557, 21 | 23789, 23
+  [monitor 2026-12-14 23:45:10] MemAvailable=284224 MiB  gpu(used,util)=23731, 19 | 23723, 93 | 23557, 8 | 23789, 22
+  [monitor 2026-12-14 23:45:30] MemAvailable=284185 MiB  gpu(used,util)=23731, 14 | 23723, 94 | 23557, 12 | 23789, 11
+  [monitor 2026-12-14 23:45:50] MemAvailable=284176 MiB  gpu(used,util)=23731, 99 | 23723, 26 | 23557, 13 | 23789, 0
+  [monitor 2026-12-14 23:46:10] MemAvailable=284161 MiB  gpu(used,util)=23731, 21 | 23723, 90 | 23557, 22 | 23789, 22
+  [monitor 2026-12-14 23:46:30] MemAvailable=284178 MiB  gpu(used,util)=23731, 23 | 23723, 99 | 23557, 22 | 23789, 24
+  [monitor 2026-12-14 23:46:50] MemAvailable=283868 MiB  gpu(used,util)=23731, 100 | 23723, 0 | 23557, 0 | 23789, 0
+  [monitor 2026-12-14 23:47:10] MemAvailable=283606 MiB  gpu(used,util)=23731, 100 | 23723, 0 | 23557, 0 | 23789, 0
+  [monitor 2026-12-14 23:47:30] MemAvailable=283622 MiB  gpu(used,util)=23731, 100 | 23723, 0 | 23557, 0 | 23789, 0
+  [monitor 2026-12-14 23:47:51] MemAvailable=283651 MiB  gpu(used,util)=23731, 91 | 23723, 16 | 23557, 21 | 23789, 22
+  [monitor 2026-12-14 23:48:11] MemAvailable=283336 MiB  gpu(used,util)=23731, 21 | 23723, 90 | 23557, 9 | 23789, 23
+  [monitor 2026-12-14 23:48:31] MemAvailable=283238 MiB  gpu(used,util)=23731, 100 | 23723, 0 | 23557, 0 | 23789, 0
+  [monitor 2026-12-14 23:48:51] MemAvailable=283224 MiB  gpu(used,util)=23731, 0 | 23723, 99 | 23557, 0 | 23789, 0
+  [monitor 2026-12-14 23:49:11] MemAvailable=283190 MiB  gpu(used,util)=23731, 5 | 23723, 99 | 23557, 21 | 23789, 14
+>>> FIRST TOKEN at +371.0s: 'TX-884'
+--- 生成文本 (15 chars, wall 371.1s, ttft 371.0s, finish stop) ---
+TX-8842 QZ-6631
+usage: {"prompt_tokens": 1047319, "completion_tokens": 93, "total_tokens": 1047412, "prompt_tokens_details": {"cached_tokens": 0}, "completion_tokens_details": {"reasoning_tokens": 82}}
+timings: {"cache_n": 0, "prompt_n": 1047319, "prompt_ms": 367072.165, "prompt_per_token_ms": 0.35, "prompt_per_second": 2853.17, "predicted_n": 93, "predicted_ms": 1159.983, "predicted_per_token_ms": 12.473, "predicted_per_second": 80.17, "ttft_s": 367.16, "tok_s": 80.17}
+=> prompt_n=1047319 prefill 2853.17 tok/s | decode 80.17 tok/s | ttft_s 367.16 | cache_n 0
+NEEDLE A(TX-8842)=True  NEEDLE B(QZ-6631)=True
+=== NEEDLE VERDICT: PASS | prompt_n=1047319 wall=371.1s ttft=371.0 ===
+--- dsv4-1m 关键日志（尾部命中 0 行）---

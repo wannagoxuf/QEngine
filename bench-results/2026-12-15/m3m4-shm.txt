@@ -1,0 +1,5 @@
+=== m3m4 subject=shm start 2026-12-15 01:16:55 ===
+[M3-138K] prompt_n=138644 prefill=5466.24 tok/s decode=107.96 tok/s ttft=25.386s wall=25.9s
+[M4-4concurrent] total 800 tok in 6.9s = 115.81 tok/s total
+    streams=['5.75', '6.22', '6.43', '6.91']
+=== m3m4 end ===

@@ -1,0 +1,28 @@
+=== needle-1M start 2026-12-15 01:18:13 ===
+units=23800 chars=4641138 (4.43 MB) est_tokens=1047510 nonce=8c83060fd6ac 暗号位置: 1190(5%) / 11900(50%)
+codes: TX-8842 / QZ-6631  max_tokens=512 timeout=900s
+  [monitor 2026-12-15 01:18:13] MemAvailable=150301 MiB  gpu(used,util)=23817, 0 | 23713, 0 | 23547, 0 | 23777, 0
+http connected at +2.9s (status 200)
+  [monitor 2026-12-15 01:18:33] MemAvailable=148931 MiB  gpu(used,util)=23817, 94 | 23713, 36 | 23547, 27 | 23777, 39
+  [monitor 2026-12-15 01:18:53] MemAvailable=148723 MiB  gpu(used,util)=23817, 25 | 23713, 87 | 23547, 30 | 23777, 27
+  [monitor 2026-12-15 01:19:13] MemAvailable=148719 MiB  gpu(used,util)=23817, 63 | 23713, 74 | 23547, 13 | 23777, 26
+  [monitor 2026-12-15 01:19:33] MemAvailable=147899 MiB  gpu(used,util)=23817, 30 | 23713, 93 | 23547, 36 | 23777, 32
+  [monitor 2026-12-15 01:19:53] MemAvailable=147873 MiB  gpu(used,util)=23817, 41 | 23713, 91 | 23547, 40 | 23777, 35
+  [monitor 2026-12-15 01:20:13] MemAvailable=147858 MiB  gpu(used,util)=23817, 91 | 23713, 42 | 23547, 29 | 23777, 11
+  [monitor 2026-12-15 01:20:33] MemAvailable=147842 MiB  gpu(used,util)=23817, 100 | 23713, 0 | 23547, 0 | 23777, 0
+  [monitor 2026-12-15 01:20:54] MemAvailable=147740 MiB  gpu(used,util)=23817, 51 | 23713, 0 | 23547, 24 | 23777, 24
+  [monitor 2026-12-15 01:21:14] MemAvailable=147797 MiB  gpu(used,util)=23817, 100 | 23713, 0 | 23547, 0 | 23777, 0
+  [monitor 2026-12-15 01:21:34] MemAvailable=147797 MiB  gpu(used,util)=23817, 0 | 23713, 100 | 23547, 0 | 23777, 0
+  [monitor 2026-12-15 01:21:54] MemAvailable=147839 MiB  gpu(used,util)=23817, 0 | 23713, 100 | 23547, 0 | 23777, 0
+  [monitor 2026-12-15 01:22:14] MemAvailable=147822 MiB  gpu(used,util)=23817, 90 | 23713, 36 | 23547, 33 | 23777, 29
+  [monitor 2026-12-15 01:22:34] MemAvailable=147581 MiB  gpu(used,util)=23817, 17 | 23713, 95 | 23547, 28 | 23777, 14
+  [monitor 2026-12-15 01:22:54] MemAvailable=147438 MiB  gpu(used,util)=23817, 31 | 23713, 86 | 23547, 31 | 23777, 29
+>>> FIRST TOKEN at +286.2s: 'TX-8842'
+--- 生成文本 (15 chars, wall 286.3s, ttft 286.2s, finish stop) ---
+TX-8842 QZ-6631
+usage: {"prompt_tokens": 1047319, "completion_tokens": 70, "total_tokens": 1047389, "prompt_tokens_details": {"cached_tokens": 0}, "completion_tokens_details": {"reasoning_tokens": 59}}
+timings: {"cache_n": 0, "prompt_n": 1047319, "prompt_ms": 282441.037, "prompt_per_token_ms": 0.27, "prompt_per_second": 3708.1, "predicted_n": 70, "predicted_ms": 859.594, "predicted_per_token_ms": 12.28, "predicted_per_second": 81.43, "ttft_s": 282.528, "tok_s": 81.43}
+=> prompt_n=1047319 prefill 3708.10 tok/s | decode 81.43 tok/s | ttft_s 282.528 | cache_n 0
+NEEDLE A(TX-8842)=True  NEEDLE B(QZ-6631)=True
+=== NEEDLE VERDICT: PASS | prompt_n=1047319 wall=286.3s ttft=286.2 ===
+--- dsv4-1m 关键日志（尾部命中 0 行）---
