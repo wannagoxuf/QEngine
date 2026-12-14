@@ -13060,7 +13060,7 @@ static void hspin(Engine* E, const volatile int* f, int v, const char* what) {
                 said = true;
                 logf_("WARNING still waiting for %s after 5 s (flag %d, want %d, layer %d)\n", what, *f, v, g_wl);
             }
-            for (int k = 0; k < (int)E->cards.size(); k++) {: success unless that card's context is broken
+            for (int k = 0; k < (int)E->cards.size(); k++) {   // never recorded: success unless that card's context is broken
                 if (!E->ev_probe[k]) continue;
                 cudaError_t er = cudaEventQuery(E->ev_probe[k]);
                 DCHECK(er == cudaSuccess || er == cudaErrorNotReady, "waiting for %s: CUDA error %s (card %d)", what,
