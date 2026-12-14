@@ -333,8 +333,13 @@ struct Card {
     uint8_t* natbuf[NST] = {};
     float* hrows = nullptr;
     uint8_t* hoff = nullptr;                     // [dsv4-rel-hostx]: decode hand-off rows to the next card (pinned)
-    uint8_t* bcast_stg = nullptr;                // [dsv4-nc4-lazyhostx]: prefill 行广播的 pinned 暂存（VMM 页不能跨卡直接拷）
-    size_t bcast_cap = 0;                        // [dsv4-nc4-lazyhostx]: 暂存容量（按需扩）
+    uint8_t* bcast_stg[2] = {};                  // [dsv4-nc4-lazyhostx] v3: prefill 行广播 pinned 双缓冲（VMM 页不能跨卡直接拷）
+    size_t bcast_cap = 0;
+    cudaEvent_t bcast_ev_d2h = nullptr;          // v3: 本卡 D2H 完成（对端 H2D 前等待）
+    cudaEvent_t bcast_ev_h2d[NCMAX] = {};        // v3: 各对端 H2D 完成（下一轮覆盖前等待）
+    int bcast_flip = 0;                          // v3: 双缓冲轮转
+    int bcast_used[NCMAX] = {};                  // v3: 本轮用到的对端卡号列表
+    int bcast_used_n = 0;
     cudaEvent_t ev_off = nullptr;                      // [dsv4-rel-hostx]: this card's distributed-prefill result rows for the owner (pinned, mapped)                     // [dsv4-rel-ram]: pinned re-pack buffers of no-copy GGUF experts (prefill staging)
     int stg_l = -1;
     // [dsv4-pf4-asplit] prefill attention split: cublasLt (shares run with the algorithm of the full slice), workspace,
@@ -6713,32 +6718,51 @@ static void compressor(Engine* E, Card& c, const Layer& W, int l, int s, int n) 
     q_fp4(c.st, lat, HD, ng, HD, 16, 1, c.src[si].ckv + (size_t)g0 * HD, HD);
     E->tc[si] = g0 + ng;
     // broadcast the new rows to the cards that hold later consumers
-    // [dsv4-nc4-lazyhostx] hostx+lazy：ckv/ik 是 VMM loan 页，跨卡 Default 拷贝非法，走 pinned 两跳
+    // [dsv4-nc4-lazyhostx] v3：hostx+lazy 时 ckv/ik 是 VMM loan 页，跨卡拷贝两端都必须在本卡 stream 上做：
+    // D2H 在 c.st（src=本卡 VMM）→ 事件 → 对端 o2.st 上 H2D（dst=对端 VMM）。双缓冲 + 覆盖等待保证
+    // pinned 复用安全；对端 attention kernel 与 H2D 同 stream，顺序天然正确。
     const bool bc_stg = E->hostx && E->lz;
     uint8_t* bc_buf = nullptr;
     const size_t bc_need = (size_t)ng * (HD * 2 + IDIM * 2);
     if (bc_stg) {
-        if (!c.bcast_stg || c.bcast_cap < bc_need) {
-            if (c.bcast_stg) DCK(cudaFreeHost(c.bcast_stg));
-            c.bcast_cap = bc_need < ((size_t)8 << 20) ? ((size_t)8 << 20) : bc_need;
-            DCK(cudaHostAlloc((void**)&c.bcast_stg, c.bcast_cap, cudaHostAllocPortable));
+        if (!c.bcast_ev_d2h) {
+            DCK(cudaEventCreateWithFlags(&c.bcast_ev_d2h, cudaEventDisableTiming));
+            for (int j2 = 0; j2 < NCMAX; j2++) DCK(cudaEventCreateWithFlags(&c.bcast_ev_h2d[j2], cudaEventDisableTiming));
         }
-        bc_buf = c.bcast_stg;
+        const int f = c.bcast_flip;
+        c.bcast_used_n = 0;
+        for (int j2 = 0; j2 < (int)E->cards.size(); j2++) {
+            const Card& o2 = E->cards[j2];
+            if (o2.dev == c.dev || (o2.l1 <= l && !E->asplit)) continue;
+            c.bcast_used[c.bcast_used_n++] = j2;
+            if (c.bcast_stg[f]) DCK(cudaStreamWaitEvent(c.st, c.bcast_ev_h2d[j2], 0));   // 上一轮该对端 H2D 完成（覆盖安全）
+        }
+        if (!c.bcast_stg[f] || c.bcast_cap < bc_need) {
+            if (c.bcast_stg[f]) DCK(cudaFreeHost(c.bcast_stg[f]));
+            c.bcast_cap = bc_need < ((size_t)8 << 20) ? ((size_t)8 << 20) : bc_need;
+            DCK(cudaHostAlloc((void**)&c.bcast_stg[f], c.bcast_cap, cudaHostAllocPortable));
+        }
+        DCK(cudaMemcpyAsync(c.bcast_stg[f], c.src[si].ckv + (size_t)g0 * HD, (size_t)ng * HD * 2,
+                            cudaMemcpyDeviceToHost, c.st));
+        DCK(cudaMemcpyAsync(c.bcast_stg[f] + (size_t)ng * HD * 2, c.src[si].ik + (size_t)g0 * IDIM, (size_t)ng * IDIM * 2,
+                            cudaMemcpyDeviceToHost, c.st));
+        DCK(cudaEventRecord(c.bcast_ev_d2h, c.st));
+        bc_buf = c.bcast_stg[f];
+        c.bcast_flip = f ^ 1;
     }
-    for (auto& o2 : E->cards) {
+    for (int j2 = 0; j2 < (int)E->cards.size(); j2++) {
+        Card& o2 = E->cards[j2];
         if (via_x1) break;   // review r10 M2: in attn_split's X1
         if (o2.dev == c.dev || (o2.l1 <= l && !E->asplit)) continue;   // R8 split: every card attends
         // (UVA copies over P2P: capturable in the decode step graph, R10)
-        if (bc_stg) {   // [dsv4-nc4-lazyhostx] VMM loan 页不能做跨卡拷贝目标/源（rel7 M4）：pinned 两跳，
-            //            D2H 与 H2D 同在 c.st 上排队，stream 顺序天然同步，缓冲按对端循环复用安全
-            DCK(cudaMemcpyAsync(bc_buf, c.src[si].ckv + (size_t)g0 * HD, (size_t)ng * HD * 2,
-                                cudaMemcpyDeviceToHost, c.st));
-            DCK(cudaMemcpyAsync(bc_buf + (size_t)ng * HD * 2, c.src[si].ik + (size_t)g0 * IDIM, (size_t)ng * IDIM * 2,
-                                cudaMemcpyDeviceToHost, c.st));
+        if (bc_stg) {   // [dsv4-nc4-lazyhostx] v3：H2D 必须在对端自己的 stream 上（dst=对端 VMM 属对端设备），
+            //            先等本卡 D2H 事件；对端后续 attention kernel 同 stream，顺序天然正确
+            DCK(cudaStreamWaitEvent(o2.st, c.bcast_ev_d2h, 0));
             DCK(cudaMemcpyAsync(o2.src[si].ckv + (size_t)g0 * HD, bc_buf, (size_t)ng * HD * 2,
-                                cudaMemcpyHostToDevice, c.st));
+                                cudaMemcpyHostToDevice, o2.st));
             DCK(cudaMemcpyAsync(o2.src[si].ik + (size_t)g0 * IDIM, bc_buf + (size_t)ng * HD * 2, (size_t)ng * IDIM * 2,
-                                cudaMemcpyHostToDevice, c.st));
+                                cudaMemcpyHostToDevice, o2.st));
+            DCK(cudaEventRecord(c.bcast_ev_h2d[j2], o2.st));
             continue;
         }
         DCK(cudaMemcpyAsync(o2.src[si].ckv + (size_t)g0 * HD, c.src[si].ckv + (size_t)g0 * HD, (size_t)ng * HD * 2,
