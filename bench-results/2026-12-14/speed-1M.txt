@@ -1,0 +1,36 @@
+=== seccomp-exp bench phase=full start 2026-12-14 21:32:42 ===
+=== subject: 1M-group dsv4-1m max-ctx=1M seccomp=default ===
+health: 200 b'{"status":"ok"}'
+--- WARMUP (discarded) 2026-12-14 21:32:42 ---
+[W1-decode] 2026-12-14 21:32:44 0, 93, 23611 1, 91, 23591 2, 80, 23715 3, 0, 0
+  prompt=50 completion=36 wall=2.0s
+  timings raw: {"cache_n": 0, "prompt_n": 50, "prompt_ms": 903.389, "prompt_per_token_ms": 18.068, "prompt_per_second": 55.35, "predicted_n": 36, "predicted_ms": 1112.118, "predicted_per_token_ms": 30.892, "predicted_per_second": 32.37, "ttft_s": 0.922, "tok_s": 32.37}
+  ==> PREFILL 55.35 tok/s | DECODE 32.37 tok/s | ttft_s 0.922 | cache_n 0
+[W2-prefill] 2026-12-14 21:32:52 0, 91, 23611 1, 92, 23591 2, 79, 23715 3, 0, 0
+  prompt=11926 completion=32 wall=4.9s
+  timings raw: {"cache_n": 0, "prompt_n": 11926, "prompt_ms": 4408.861, "prompt_per_token_ms": 0.37, "prompt_per_second": 2705.01, "predicted_n": 32, "predicted_ms": 475.651, "predicted_per_token_ms": 14.864, "predicted_per_second": 67.28, "ttft_s": 4.431, "tok_s": 67.28}
+  ==> PREFILL 2705.01 tok/s | DECODE 67.28 tok/s | ttft_s 4.431 | cache_n 0
+[W3-settle] 2026-12-14 21:32:56 0, 75, 23611 1, 74, 23591 2, 70, 23715 3, 0, 0
+  prompt=45 completion=5 wall=1.1s
+  timings raw: {"cache_n": 0, "prompt_n": 45, "prompt_ms": 984.797, "prompt_per_token_ms": 21.884, "prompt_per_second": 45.69, "predicted_n": 5, "predicted_ms": 77.665, "predicted_per_token_ms": 15.533, "predicted_per_second": 64.38, "ttft_s": 1.008, "tok_s": 64.38}
+  ==> PREFILL 45.69 tok/s | DECODE 64.38 tok/s | ttft_s 1.008 | cache_n 0
+--- WARMUP done, settle 10s 2026-12-14 21:32:57 ---
+[M1-decode-short] 2026-12-14 21:33:14 0, 75, 23611 1, 83, 23591 2, 90, 23715 3, 0, 0
+  prompt=53 completion=256 wall=7.5s
+  timings raw: {"cache_n": 0, "prompt_n": 53, "prompt_ms": 966.753, "prompt_per_token_ms": 18.241, "prompt_per_second": 54.82, "predicted_n": 256, "predicted_ms": 6540.501, "predicted_per_token_ms": 25.549, "predicted_per_second": 39.14, "ttft_s": 0.977, "tok_s": 39.14}
+  ==> PREFILL 54.82 tok/s | DECODE 39.14 tok/s | ttft_s 0.977 | cache_n 0
+[M2-prefill-11.9K] 2026-12-14 21:33:24 0, 88, 23611 1, 87, 23591 2, 91, 23715 3, 0, 0
+  prompt=11927 completion=32 wall=4.9s
+  timings raw: {"cache_n": 0, "prompt_n": 11927, "prompt_ms": 4415.802, "prompt_per_token_ms": 0.37, "prompt_per_second": 2700.98, "predicted_n": 32, "predicted_ms": 439.914, "predicted_per_token_ms": 13.747, "predicted_per_second": 72.74, "ttft_s": 4.429, "tok_s": 72.74}
+  ==> PREFILL 2700.98 tok/s | DECODE 72.74 tok/s | ttft_s 4.429 | cache_n 0
+[M3-longctx-138K] 2026-12-14 21:33:57 0, 95, 23611 1, 89, 23591 2, 93, 23715 3, 0, 0
+  prompt=138646 completion=166 wall=28.3s
+  timings raw: {"cache_n": 0, "prompt_n": 138646, "prompt_ms": 23311.399, "prompt_per_token_ms": 0.168, "prompt_per_second": 5947.56, "predicted_n": 166, "predicted_ms": 4691.753, "predicted_per_token_ms": 28.264, "predicted_per_second": 35.38, "ttft_s": 23.327, "tok_s": 35.38}
+  ==> PREFILL 5947.56 tok/s | DECODE 35.38 tok/s | ttft_s 23.327 | cache_n 0
+[M4-4concurrent] 2026-12-14 21:34:23 0, 87, 23611 1, 80, 23591 2, 91, 23715 3, 0, 0
+  total 800 tok in 15.8s = 50.56 tok/s total
+  stream0: (200, 14.297565698623657)
+  stream1: (200, 15.745629787445068)
+  stream2: (200, 14.539337635040283)
+  stream3: (200, 15.819368362426758)
+=== bench end 2026-12-14 21:34:23 ===

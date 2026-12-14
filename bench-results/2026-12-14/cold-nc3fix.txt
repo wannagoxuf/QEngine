@@ -1,0 +1,4 @@
+=== cold bench subject=nc3fix start 2026-12-14 22:47:30 ===
+[M1-cold-54tok] prompt_n=54 cache_hit_warmup=ok prefill=100.11 tok/s decode=99.91 tok/s ttft=0.545s
+[M2-cold-11.9K] prompt_n=19654 cache_hit_warmup=ok prefill=5411.43 tok/s decode=42.26 tok/s ttft=3.639s
+=== cold bench end ===

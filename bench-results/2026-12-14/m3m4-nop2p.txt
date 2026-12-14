@@ -1,0 +1,5 @@
+=== m3m4 subject=nop2p start 2026-12-14 23:40:17 ===
+[M3-138K] prompt_n=138646 prefill=3722.82 tok/s decode=93.34 tok/s ttft=37.258s wall=37.7s
+[M4-4concurrent] total 800 tok in 8.9s = 89.58 tok/s total
+    streams=['6.16', '8.69', '8.78', '8.93']
+=== m3m4 end ===

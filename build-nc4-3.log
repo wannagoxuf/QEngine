@@ -1,0 +1,18 @@
+#0 building with "default" instance using docker driver
+
+#1 [internal] load build definition from Dockerfile
+#1 transferring dockerfile: 21.55kB done
+#1 DONE 0.0s
+
+#2 resolve image config for docker-image://docker.io/docker/dockerfile:1
+#2 ERROR: failed to do request: Head "https://docker.m.daocloud.io/v2/docker/dockerfile/manifests/1?ns=docker.io": net/http: TLS handshake timeout
+------
+ > resolve image config for docker-image://docker.io/docker/dockerfile:1:
+------
+Dockerfile:1
+--------------------
+   1 | >>> # syntax=docker/dockerfile:1
+   2 |     # QEngine: one inference server image for Qwen3.8-27B, Qwen3.8-Flash-Next, DeepSeek-V4.1-Flash, GLM-5.3-Flash,
+   3 |     # gpt-oss-120B and Inkling-2-Mini (tuned on 3x RTX 3090). The 27B, Flash-Next and GLM engines carry GPU code (SASS) for
+--------------------
+ERROR: failed to build: failed to solve: failed to resolve source metadata for docker.io/docker/dockerfile:1: failed to do request: Head "https://docker.m.daocloud.io/v2/docker/dockerfile/manifests/1?ns=docker.io": net/http: TLS handshake timeout

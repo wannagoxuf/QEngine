@@ -1,0 +1,17 @@
+--- dsv4-a seccomp 直证 2026-12-14 21:11:35 ---
+init PID=853762
+CapEff:	00000000a80425fb
+NoNewPrivs:	0
+Seccomp:	2
+Seccomp_filters:	1
+SecurityOpt=[label=disable]
+DeviceRequests=[{"Driver":"cdi","Count":0,"DeviceIDs":["nvidia.com/gpu=0","nvidia.com/gpu=1","nvidia.com/gpu=2"],"Capabilities":null,"Options":null}]
+Binds=["/D/home/wannago/work/models/DeepSeek-V4.1-Flash-1017-GGUF:/app/models/dsv4:ro","qengine-cache:/root/.cache/qengine"]
+PortBindings={"8080/tcp":[{"HostIp":"","HostPort":"12345"}],"9393/tcp":[{"HostIp":"127.0.0.1","HostPort":"9393"}]}
+Env(自设)=QE_MODEL=/app/models/dsv4/Maya-S QE_DEVICES=0,1,2 
+容器内 io_uring_setup(425) 直测:
+IO_URING_FAIL: errno=1 (Operation not permitted)
+kernel: 6.8.0-155-generic
+   CapEff:	00000000a80425fb
+   NoNewPrivs:	0
+   Seccomp:	2
