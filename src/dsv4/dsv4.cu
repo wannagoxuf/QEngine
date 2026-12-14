@@ -6727,7 +6727,7 @@ static void compressor(Engine* E, Card& c, const Layer& W, int l, int s, int n) 
     if (bc_stg) {
         if (!c.bcast_ev_d2h) {
             DCK(cudaEventCreateWithFlags(&c.bcast_ev_d2h, cudaEventDisableTiming));
-            for (int j2 = 0; j2 < NCMAX; j2++) DCK(cudaEventCreateWithFlags(&c.bcast_ev_h2d[j2], cudaEventDisableTiming));
+            // [dsv4-nc4-lazyhostx] v5：ev_h2d[j2] 改在对端上下文首次创建（record 必须事件与 stream 同设备）
         }
         const int f = c.bcast_flip;
         c.bcast_used_n = 0;
@@ -6763,6 +6763,8 @@ static void compressor(Engine* E, Card& c, const Layer& W, int l, int s, int n) 
                                 cudaMemcpyHostToDevice, o2.st));
             DCK(cudaMemcpyAsync(o2.src[si].ik + (size_t)g0 * IDIM, bc_buf + (size_t)ng * HD * 2, (size_t)ng * IDIM * 2,
                                 cudaMemcpyHostToDevice, o2.st));
+            if (!c.bcast_ev_h2d[j2])   // [dsv4-nc4-lazyhostx] v5：对端上下文内首次创建（同设备才可 record）
+                DCK(cudaEventCreateWithFlags(&c.bcast_ev_h2d[j2], cudaEventDisableTiming));
             DCK(cudaEventRecord(c.bcast_ev_h2d[j2], o2.st));
             continue;
         }
