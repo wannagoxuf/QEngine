@@ -2086,7 +2086,8 @@ static bool lz_mk(const Card& c, size_t b, unsigned long long* h) {
 }
 static bool lz_map(const Card& c, unsigned long long va, size_t b, unsigned long long h) {
     if (lzd().map((CUdeviceptr)va, b, 0, (CUmemGenericAllocationHandle)h, 0) != CUDA_SUCCESS) return false;
-    if (lzd().access((CUdeviceptr)va, b, c.lz_acc.data(), c.lz_acc.size()) == CUDA_SUCCESS) return true;
+    if (c.lz_acc.empty() || lzd().access((CUdeviceptr)va, b, c.lz_acc.data(), c.lz_acc.size()) == CUDA_SUCCESS)
+        return true;   // [dsv4-nc4-lazyhostx] hostx 下无 peers：VMM 只映射属主卡，无需 SetAccess
     lzd().unmap((CUdeviceptr)va, b);   // (review kb L: no mapping left behind on a failed access)
     return false;
 }
@@ -2297,7 +2298,8 @@ static bool lz_pool_alloc(Engine* E, Card& c, size_t off) {
         cur = hi;
     }
     big(cur, tot);
-    if (ok && lzd().access(va, tot, c.lz_acc.data(), c.lz_acc.size()) != CUDA_SUCCESS) ok = false;
+    if (ok && !c.lz_acc.empty() && lzd().access(va, tot, c.lz_acc.data(), c.lz_acc.size()) != CUDA_SUCCESS)
+        ok = false;   // [dsv4-nc4-lazyhostx] 空 lz_acc：跳过 SetAccess（同 ②）
     if (!ok) {
         for (auto& [o, b] : done) lzd().unmap(va + o, b);
         for (auto& ch : c.lzc) lzd().release((CUmemGenericAllocationHandle)ch.h);
@@ -3280,7 +3282,10 @@ Engine* create(const Options& opt) {
         bool allp = !p2p_fail;
         for (int k = 0; k < NC; k++)
             for (int j = 0; j < NC; j++) allp = allp && (j == k || can_peer(k, j));
-        E->lz = E->gg && E->psplit && o.dyn && o.maxctx > lz_base_ctx() && !getenv("DSV4_NOCTXLAZY") && lzd().ok && allp;
+        // [dsv4-nc4-lazyhostx] rel7 M4 的失败点（跨卡 memcpy VMM→VMM）已被 r10 M2 的 via_x1 移除：attn_split 下
+    // 广播走 LL12（hostx 时 rx 环是 portable mapped host 内存），attn kernel 只读本卡 ckv——VMM 页全程只被
+    // 属主卡访问，hostx 下允许 lazy（2026-12-14 主人令，实测验证后合入）
+    E->lz = E->gg && E->psplit && o.dyn && o.maxctx > lz_base_ctx() && !getenv("DSV4_NOCTXLAZY") && lzd().ok && (allp || E->hostx);
         // [dsv4-rel8-ctxdef] the server's default context (no --max-ctx): the lazy reservation serves it for free; the
         // static one maps every position at load, so the default is ctx_static there (an explicit --max-ctx always wins)
         if (o.ctx_static > 0) {
@@ -3328,7 +3333,8 @@ Engine* create(const Options& opt) {
             }
         }
         if (!E->lz && !allp && E->gg && o.maxctx > lz_base_ctx() && !getenv("DSV4_NOCTXLAZY"))
-            logf_("context reservation: static for all %d positions (the lazy one needs peer access between every pair of cards)\n", o.maxctx);
+            logf_("context reservation: static for all %d positions (the lazy one needs %s)\n", o.maxctx,
+              E->hostx ? "the GGUF split pool and the dynamic tier" : "peer access between every pair of cards");
         if (E->lz) {
             const int bc = lz_base_ctx();
             for (int s = 0; s < 4; s++)
