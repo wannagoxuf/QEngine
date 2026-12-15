@@ -2899,6 +2899,33 @@ static void hand_off_pp(Engine* E, Card& c, Card& p, int n, int r0, cudaEvent_t 
                 paC.type, paC.device, paP.type, paP.device, (int)c.dev);
         cudaGetLastError();
     }
+    {   // [dsv4-nc2 调试] 矩阵测试：交换前/后指针 × 偏移 0/81920，各 1KB
+        // pre0 = A 段 hand_off 时的 c.pre（交换前）；当前 c.pre = B 段（交换后可能已换）
+        static float* pre0_saved = nullptr;
+        // （pre0 由调用方保存：进入 B 段前的 c.pre）
+        extern float* g_pre0_dbg;   // 由 PP 分支赋值点保存
+        float* pre0 = g_pre0_dbg;
+        struct Case { const char* nm; const void* d; const void* s; size_t off; };
+        Case cs[4] = {
+            {"pre0+0",   (const void*)pre0,               (const void*)p.pre,               0},
+            {"pre0+81920", (const void*)(pre0 ? pre0 + 20480 : nullptr), (const void*)(p.pre + 20480), 20480},
+            {"cur+0",    (const void*)c.pre,              (const void*)p.pre,               0},
+            {"cur+81920", (const void*)(c.pre + 20480),   (const void*)(p.pre + 20480),     20480},
+        };
+        (void)cs[1].off; (void)cs[3].off;
+        for (int ci = 0; ci < 4; ci++) {
+            char scratch[1024];
+            // 4 发小拷贝：card0→card1 的 1KB（偏移用字节）
+            const void* ds = (const char*)cs[ci].d + cs[ci].off;
+            const void* ss = (const char*)cs[ci].s + cs[ci].off;
+            cudaError_t e__ = cudaMemcpyAsync((void*)ds, ss, 1024, cudaMemcpyDeviceToDevice, c.st);
+            cudaError_t e2__ = cudaStreamSynchronize(c.st);
+            fprintf(stderr, "[matrix %d %s] copy=%s sync=%s\n", ci, cs[ci].nm,
+                    cudaGetErrorString(e__), cudaGetErrorString(e2__));
+            cudaGetLastError();
+            (void)scratch;
+        }
+    }
     cudaError_t e1__ = cudaMemcpyAsync(c.pre + o1, p.pre + o1, b1, cudaMemcpyDeviceToDevice, c.st);
     fprintf(stderr, "[hop] pre: %s | o1=%zu b1=%zu | c.pre=%p(c.dev=%d) p.pre=%p(p.dev=%d) | HC=%d\n",
             cudaGetErrorString(e1__), o1, b1, (void*)c.pre, c.dev, (void*)p.pre, p.dev, HC);
@@ -11335,7 +11362,8 @@ static void forward(Engine* E, int s, int n) {
         DCK(cudaSetDevice(E->cards.back().dev));
         return;
     }
-    static const bool pfpp = getenv("DSV4_PFPP") != nullptr;   // [dsv4-nc2] prefill 层间流水 micro-batch ×2
+    float* g_pre0_dbg = nullptr;
+static const bool pfpp = getenv("DSV4_PFPP") != nullptr;   // [dsv4-nc2] prefill 层间流水 micro-batch ×2
     if (pfpp && (int)E->cards.size() == 2 && n >= 2048) {
         // A 半行 [s, s+pa)、B 半行 [s+pa, s+n)：card0 连续跑 A.L0-24、B.L0-24（两段行区间独立不冲突），
         // card1 等 A hand_off 后跑 A.L25-39（与 card0 的 B 并行），再等 B hand_off 跑 B.L25-39。
@@ -11351,6 +11379,7 @@ static void forward(Engine* E, int s, int n) {
         for (int l = c0.l0; l < c0.l1; l++) {
             kv_in(E, l, s, pa);
             layer_fwd(E, l, s, pa, const_cast<int*>(&selkA));
+            g_pre0_dbg = c.pre;   // 保存交换前 pre 基址
             kv_out(E, l, s, pa);
         }
         hand_off_pp(E, c1, c0, pa, 0, c0.ev, c1.ev);
