@@ -912,6 +912,7 @@ int dsv4_dual_prefill(void* p, int slot, const int* ids, int n, int* reuse_out) 
         h->next = -1;
         h->snap.clear();
         h->live = 0;
+        if (slot_use(h->e, slot) == 0) reset(h->e);   // 失败的新序列：清掉它可能留下的半截 run
         slot_release(h->e, slot);
     }
     return t;
