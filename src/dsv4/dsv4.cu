@@ -2902,19 +2902,26 @@ static void hand_off_pp(Engine* E, Card& c, Card& p, int n, int r0, cudaEvent_t 
     {   // [dsv4-nc2 调试] dst/src 分侧矩阵：各测 0/81920 两发 1KB（card1<->card0 P2P）
         float* dp0 = c.pre; float* dp1 = c.pre + 20480;
         float* sp0 = p.pre; float* sp1 = p.pre + 20480;
-        for (int ci = 0; ci < 2; ci++) {
-            float* d = ci ? dp1 : dp0;
-            cudaError_t e__ = cudaMemcpyAsync(d, (const void*)sp0, 1024, cudaMemcpyDeviceToDevice);
-            cudaError_t e2__ = cudaDeviceSynchronize();
-            fprintf(stderr, "[matrix %s] copy=%s sync=%s\n", ci ? "dst+81920" : "dst+0",
-                    cudaGetErrorString(e__), cudaGetErrorString(e2__));
-        }
-        for (int ci = 0; ci < 2; ci++) {
-            const float* s = ci ? (const float*)sp1 : (const float*)sp0;
-            cudaError_t e__ = cudaMemcpyAsync((void*)dp0, s, 1024, cudaMemcpyDeviceToDevice);
-            cudaError_t e2__ = cudaDeviceSynchronize();
-            fprintf(stderr, "[matrix %s] copy=%s sync=%s\n", ci ? "src+81920" : "src+0",
-                    cudaGetErrorString(e__), cudaGetErrorString(e2__));
+        {   // [dsv4-nc2] 组合矩阵：stream × 大小 × 双侧偏移（完整复刻正式调用的变量空间）
+            cudaStream_t streams[3] = {0, c1.st, c0.st};
+            const char* snm[3] = {"默认流", "c1.st", "c0.st"};
+            size_t sizes[2] = {81920, 1024};
+            int dr0[2] = {81920, 0};
+            int sr0[2] = {81920, 0};
+            int combo = 0;
+            for (int si = 0; si < 3; si++)
+                for (int sz = 0; sz < 2; sz++)
+                    for (int off = 0; off < 2; off++) {
+                        const void* d = (const char*)c.pre + dr0[off];
+                        const void* s = (const char*)p.pre + sr0[off];
+                        cudaError_t e__ = cudaMemcpyAsync((void*)d, s, sizes[sz],
+                                                          cudaMemcpyDeviceToDevice, streams[si]);
+                        cudaError_t e2__ = cudaDeviceSynchronize();
+                        fprintf(stderr, "[combo %d stream=%s size=%zu 双偏移=%d] copy=%s sync=%s\n",
+                                combo++, snm[si], sizes[sz], off,
+                                cudaGetErrorString(e__), cudaGetErrorString(e2__));
+                    }
+            cudaGetLastError();
         }
         {   // [dsv4-nc2 调试] stream 归属检验：c1.st + dst+81920 的 D2D
             cudaError_t e__ = cudaMemcpyAsync((void*)dp1, (const void*)sp0, 81920, cudaMemcpyDeviceToDevice);
