@@ -1,0 +1,5 @@
+=== m3m4 subject=conc start 2026-12-15 10:58:45 ===
+[M3-138K] prompt_n=138644 prefill=3633.61 tok/s decode=84.79 tok/s ttft=38.862s wall=39.8s
+[M4-4concurrent] total 800 tok in 7.6s = 104.87 tok/s total
+    streams=['4.92', '7.10', '7.57', '7.63']
+=== m3m4 end ===
