@@ -3294,7 +3294,7 @@ Engine* create(const Options& opt) {
               E_pfxb_n, g_pfxa_bytes / 1e9, E_pfxb_min);
     }
     // [dsv4-rel-hostx]: through host memory the head split needs the Q8_0 head (whole-row copies, no remote stores)
-    E->hsplit = o.hsplit && E->asplit && (!E->hostx || !o.gguf_model.empty());
+    E->hsplit = o.hsplit && E->asplit && NC >= 3 && (!E->hostx || !o.gguf_model.empty());   // [dsv4-nc2] 汇聚 two-peers 假设，2 卡先禁（head 全在最后卡）
     if (o.borrow && !E->borrow && !E->gborrow) logf_("workspace borrowing off (needs the expert split and the FP4 dynamic tier)\n");   // r9 L5
     if (o.hsplit && !E->hsplit) logf_("output head split off (needs P2P between every pair)\n");
     ldtl("peer setup");   // R24 [dsv4-r24-load] load timeline
@@ -7523,7 +7523,8 @@ static void attn_share(Engine* E, Card& k, int ki, const Layer& W, int l, int s,
         int js[NCMAX - 1], nj = 0;   // [dsv4-nc4]
         for (int j = 0; j < NC; j++)
             if (j != ki) js[nj++] = j;
-        const Layer::AShare &B0 = W.ash[js[0]], &B1 = W.ash[js[1]];   // [dsv4-nc4] 4 卡还有 B2 = js[2]
+        const Layer::AShare &B0 = W.ash[js[0]];
+        const Layer::AShare &B1 = W.ash[nj > 1 ? js[1] : js[0]];   // [dsv4-nc2] nj==1 时占位（t1 不构造）
         XSeg t0{}, t1{}, t2{};
         if (x2q) {   // [dsv4-dec2-x2q]: their int8 columns + scales straight into wo_b's input
             auto seg = [&](const Layer::AShare& B) {
@@ -7531,15 +7532,18 @@ static void attn_share(Engine* E, Card& k, int ki, const Layer& W, int l, int s,
                              {k.d_di8s + (size_t)B.g0 * OLR / 32, OG * OLR / 32, B.ng * OLR / 32, 0, -1}});
             };
             t0 = seg(B0);
-            t1 = seg(B1);
+            if (nj > 1) t1 = seg(B1);
             if (nj > 2) t2 = seg(W.ash[js[2]]);
         } else {
             t0 = xseg({{o2 + (size_t)B0.g0 * OLR, OG * OLR, B0.ng * OLR, 0, -1}});
-            t1 = xseg({{o2 + (size_t)B1.g0 * OLR, OG * OLR, B1.ng * OLR, 0, -1}});
+            if (nj > 1) t1 = xseg({{o2 + (size_t)B1.g0 * OLR, OG * OLR, B1.ng * OLR, 0, -1}});
             if (nj > 2) t2 = xseg({{o2 + (size_t)W.ash[js[2]].g0 * OLR, OG * OLR, W.ash[js[2]].ng * OLR, 0, -1}});
         }
-        xpull2(k, t0, k.rx2 + (size_t)js[0] * MAXR * X2W, t1, k.rx2 + (size_t)js[1] * MAXR * X2W, n, tag + 1,
-               nj > 2 ? &t2 : nullptr, nj > 2 ? k.rx2 + (size_t)js[2] * MAXR * X2W : nullptr);
+        if (nj == 1)   // [dsv4-nc2] 单对端：xpull2 的两 peer 假设不成立
+            xpull(k, t0, k.rx2 + (size_t)js[0] * MAXR * X2W, tag + 1);
+        else
+            xpull2(k, t0, k.rx2 + (size_t)js[0] * MAXR * X2W, t1, k.rx2 + (size_t)js[1] * MAXR * X2W, n, tag + 1,
+                   nj > 2 ? &t2 : nullptr, nj > 2 ? k.rx2 + (size_t)js[2] * MAXR * X2W : nullptr);
     }
     const bool own = ki == W.card;
     float* y = own ? k.ao + A.n0 : k.d_ysl;
@@ -7609,11 +7613,17 @@ static void attn_split(Engine* E, Card& c, const Layer& W, int l, int s, int n, 
         int js[NCMAX - 1], nj = 0;   // [dsv4-nc4]
         for (int j = 0; j < NC; j++)
             if (j != oi) js[nj++] = j;
-        const Layer::AShare &B0 = W.ash[js[0]], &B1 = W.ash[js[1]];
-        XSeg u0 = xseg({{c.ao + B0.n0, D, B0.nn, 0, -1}}), u1 = xseg({{c.ao + B1.n0, D, B1.nn, 0, -1}}), u2{};
-        if (nj > 2) u2 = xseg({{c.ao + W.ash[js[2]].n0, D, W.ash[js[2]].nn, 0, -1}});
-        xpull2(c, u0, c.rx3 + (size_t)js[0] * MAXR * X3W, u1, c.rx3 + (size_t)js[1] * MAXR * X3W, n, tag + 2,
-               nj > 2 ? &u2 : nullptr, nj > 2 ? c.rx3 + (size_t)js[2] * MAXR * X3W : nullptr);
+        const Layer::AShare &B0 = W.ash[js[0]];
+        const Layer::AShare &B1 = W.ash[nj > 1 ? js[1] : js[0]];   // [dsv4-nc2] nj==1 时占位（u1 不构造）
+        XSeg u0 = xseg({{c.ao + B0.n0, D, B0.nn, 0, -1}}), u1{}, u2{};
+        if (nj == 1) {   // [dsv4-nc2] 单对端：单 pull
+            xpull(c, u0, c.rx3 + (size_t)js[0] * MAXR * X3W, tag + 2);
+        } else {
+            u1 = xseg({{c.ao + B1.n0, D, B1.nn, 0, -1}});
+            if (nj > 2) u2 = xseg({{c.ao + W.ash[js[2]].n0, D, W.ash[js[2]].nn, 0, -1}});
+            xpull2(c, u0, c.rx3 + (size_t)js[0] * MAXR * X3W, u1, c.rx3 + (size_t)js[1] * MAXR * X3W, n, tag + 2,
+                   nj > 2 ? &u2 : nullptr, nj > 2 ? c.rx3 + (size_t)js[2] * MAXR * X3W : nullptr);
+        }
     }
 }
 // [dsv4-rel2-p1] (see kv_bytes)
@@ -7829,7 +7839,7 @@ static bool pfas_ok(Engine* E, const Layer& W, int n) {
     for (int j = 0; j < (int)E->cards.size(); j++) {   // [dsv4-nc4]
         const Layer::AShare& A = W.ash[j];
         if (!A.wq_b.sq || !A.wo_a.sq || !A.wo_b.sq || !E->cards[j].big) return false;
-        if (A.ng * AT_HG != 16 && A.ng * AT_HG != 24) return false;   // the k_attn_tc3 instances ([dsv4-nc4] 4 卡每卡都是 16 头)
+        if (A.ng * AT_HG != 16 && A.ng * AT_HG != 24 && A.ng * AT_HG != 32) return false;   // the k_attn_tc3/tc5 instances ([dsv4-nc4] 每卡 16 头；[dsv4-nc2] 32)
     }
     for (auto& k : E->cards) {
         if (k.as_init) continue;
@@ -7846,6 +7856,7 @@ static bool pfas_ok(Engine* E, const Layer& W, int n) {
         ok = ok && cudaFuncSetAttribute(k_attn_tc3<2, 24>, cudaFuncAttributeMaxDynamicSharedMemorySize, tc3_smem<2, 24>()) == cudaSuccess;
         ok = ok && cudaFuncSetAttribute(k_attn_tc5<16>, cudaFuncAttributeMaxDynamicSharedMemorySize, tc5_smem<16>()) == cudaSuccess;
         ok = ok && cudaFuncSetAttribute(k_attn_tc5<24>, cudaFuncAttributeMaxDynamicSharedMemorySize, tc5_smem<24>()) == cudaSuccess;
+        ok = ok && cudaFuncSetAttribute(k_attn_tc5<32>, cudaFuncAttributeMaxDynamicSharedMemorySize, tc5_smem<32>()) == cudaSuccess;   // [dsv4-nc2] 52.3KB < 99KB
         if (!ok) {   // review pf4 L5: degrade (the split stays off; what was created is kept, a few MB)
             cudaGetLastError();
             logf_("prefill attention split: no cublasLt / workspace / events on card %d: off\n", k.dev);
@@ -8007,12 +8018,14 @@ static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n
             const bf16* ck = scs[j] ? scs[j]->ckv : nullptr;
             if (E_tc5_off && nh == 16)
                 k_attn_tc3<1, 16><<<m, 256, tc3_smem<1, 16>(), k.st>>>(q, s + b0, kvp, ck, sp, nsel, ITOPK, A.sink, o, h0);
-            else if (E_tc5_off)
+            else if (E_tc5_off && nh == 24)
                 k_attn_tc3<2, 24><<<m, 256, tc3_smem<2, 24>(), k.st>>>(q, s + b0, kvp, ck, sp, nsel, ITOPK, A.sink, o, h0);
             else if (nh == 16)   // [dsv4-pf13-attnsrc] transposed core, bit-identical to k_attn_tc3
                 k_attn_tc5<16><<<m, 256, tc5_smem<16>(), k.st>>>(q, s + b0, kvp, ck, sp, nsel, ITOPK, A.sink, o, h0);
-            else
+            else if (nh == 24)
                 k_attn_tc5<24><<<m, 256, tc5_smem<24>(), k.st>>>(q, s + b0, kvp, ck, sp, nsel, ITOPK, A.sink, o, h0);
+            else   // [dsv4-nc2] nh == 32（E_tc5_off 对 32 头无 tc3 实例，仍走 tc5）
+                k_attn_tc5<32><<<m, 256, tc5_smem<32>(), k.st>>>(q, s + b0, kvp, ck, sp, nsel, ITOPK, A.sink, o, h0);
             rope(k.st, o + (size_t)h0 * HD, NH * HD, m, nh, HD, k.cosv[kind], k.sinv[kind], s + b0, 1, 1);
             k_to_bf16s<<<cdiv((size_t)m * nh * HD, 256), 256, 0, k.st>>>(o + (size_t)h0 * HD, NH * HD, m, nh * HD,
                                                                        ob + (size_t)h0 * HD, NH * HD);
