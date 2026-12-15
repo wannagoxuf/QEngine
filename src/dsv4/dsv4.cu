@@ -2899,6 +2899,25 @@ static void hand_off_pp(Engine* E, Card& c, Card& p, int n, int r0, cudaEvent_t 
                 paC.type, paC.device, paP.type, paP.device, (int)c.dev);
         cudaGetLastError();
     }
+    {   // [dsv4-nc2 调试] dst/src 分侧矩阵：各测 0/81920 两发 1KB（card1<->card0 P2P）
+        float* dp0 = c.pre; float* dp1 = c.pre + 20480;
+        float* sp0 = p.pre; float* sp1 = p.pre + 20480;
+        for (int ci = 0; ci < 2; ci++) {
+            float* d = ci ? dp1 : dp0;
+            cudaError_t e__ = cudaMemcpyAsync(d, (const void*)sp0, 1024, cudaMemcpyDeviceToDevice);
+            cudaError_t e2__ = cudaDeviceSynchronize();
+            fprintf(stderr, "[matrix %s] copy=%s sync=%s\n", ci ? "dst+81920" : "dst+0",
+                    cudaGetErrorString(e__), cudaGetErrorString(e2__));
+        }
+        for (int ci = 0; ci < 2; ci++) {
+            const float* s = ci ? (const void*)sp1 : (const void*)sp0;
+            cudaError_t e__ = cudaMemcpyAsync((void*)dp0, s, 1024, cudaMemcpyDeviceToDevice);
+            cudaError_t e2__ = cudaDeviceSynchronize();
+            fprintf(stderr, "[matrix %s] copy=%s sync=%s\n", ci ? "src+81920" : "src+0",
+                    cudaGetErrorString(e__), cudaGetErrorString(e2__));
+        }
+        cudaGetLastError();
+    }
     cudaError_t e1__ = cudaMemcpyAsync(c.pre + o1, p.pre + o1, b1, cudaMemcpyDeviceToDevice, c.st);
     fprintf(stderr, "[hop] pre: %s | o1=%zu b1=%zu | c.pre=%p(c.dev=%d) p.pre=%p(p.dev=%d) | HC=%d\n",
             cudaGetErrorString(e1__), o1, b1, (void*)c.pre, c.dev, (void*)p.pre, p.dev, HC);
