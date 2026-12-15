@@ -7833,7 +7833,8 @@ static bool pfas_gemm(Card& k, const F8& Wsh, const bf16* wd, int grow0, int Nfu
     return true;
 }
 static bool pfas_ok(Engine* E, const Layer& W, int n) {
-    if (E_pfas_off || !E->asplit || E->hostx || W.dspark || n < E_pfas_min || n > 64 * 512 || !E->o.attn_tc || E_attn2_off ||
+    static const bool E_npfas = getenv("DSV4_NOPFAS") != nullptr;   // [dsv4-nc2] 只禁 prefill 头切（tc5<32> 数值未调平），decode 头切走基础核保留
+    if (E_npfas || E_pfas_off || !E->asplit || E->hostx || W.dspark || n < E_pfas_min || n > 64 * 512 || !E->o.attn_tc || E_attn2_off ||
         E->cards.size() < 2)   // (review pf4 M1: not in the no-P2P host-exchange mode)
         return false;
     for (int j = 0; j < (int)E->cards.size(); j++) {   // [dsv4-nc4]
