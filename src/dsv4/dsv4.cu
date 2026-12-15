@@ -6866,6 +6866,21 @@ int slot_use(Engine* E, int slot) {
     kv_bind(E);   // src 视图按本槽的 ab 重绑（ab 已随标量换入）
     return 0;
 }
+// [dsv4-conc-p2] 装载完成（prefill 之后）：当前槽的状态进影子、标记活序列（capi 的 dual_prefill 调）
+void slot_commit(Engine* E, int slot) {
+    if (!E->dual || slot < 0 || slot > 1) return;
+    slot_state_store(E, slot);
+    E->slot_live[slot] = true;
+}
+// 槽释放（drop/park 之后）：影子作废、活标记清除（其 run 已由 reset/park 释放或归 rid）
+void slot_release(Engine* E, int slot) {
+    if (slot < 0 || slot > 1) return;
+    E->slot_live[slot] = false;
+    E->slot_ready[slot] = false;
+    for (int si = 0; si < 4; si++) E->ss[slot].ares[si] = 0;
+}
+// [dsv4-conc-p2] 采样式解码是否开启（双激活限 greedy）：C API 看不到 Engine 的成员，走这个小访问器
+bool sampling_on(const Engine* E) { return E->samp_on; }
 
 // ---------------------------------------------------------------- forward pieces
 

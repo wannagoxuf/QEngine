@@ -315,6 +315,9 @@ int seq_park_ex(Engine* E, std::vector<uint8_t>& out, bool keep_ring);
 // with dual == false nothing of this path runs (single-sequence behavior unchanged).
 int dual_enable(Engine* E, bool on);
 int slot_use(Engine* E, int slot);
+void slot_commit(Engine* E, int slot);   // a just-loaded slot: its state into the shadow, marked live
+void slot_release(Engine* E, int slot);  // after a drop/park: shadow invalid, not live
+bool sampling_on(const Engine* E);       // sampled decoding on (dual active needs greedy)
 void seq_res_free(Engine* E, int id);
 size_t seq_res_host(Engine* E, int id);   // host bytes of a parked id (0 while in VRAM)
 bool seq_res_alive(Engine* E, int id);    // false: dropped (or unknown)

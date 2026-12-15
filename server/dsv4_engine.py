@@ -132,6 +132,25 @@ class CLib:
             L.dsv4_ctx_idle.restype = ctypes.c_int
             L.dsv4_ctx_idle.argtypes = [ctypes.c_void_p]
         L.dsv4_reset.restype = None
+        # [dsv4-conc-p2] 双激活（阶段 2，P2-A）：两个槽各持一条序列，按槽 prefill/step/drop
+        self.has_dual = all(hasattr(L, f) for f in ("dsv4_dual_begin", "dsv4_dual_prefill", "dsv4_dual_step",
+                                                   "dsv4_dual_drop", "dsv4_dual_pos", "dsv4_dual_used", "dsv4_dual_end"))
+        if self.has_dual:
+            L.dsv4_dual_begin.restype = ctypes.c_int
+            L.dsv4_dual_begin.argtypes = [ctypes.c_void_p]
+            L.dsv4_dual_prefill.restype = ctypes.c_int
+            L.dsv4_dual_prefill.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.c_int,
+                                            ctypes.POINTER(ctypes.c_int)]
+            L.dsv4_dual_step.restype = ctypes.c_int
+            L.dsv4_dual_step.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.c_int]
+            L.dsv4_dual_drop.restype = ctypes.c_int
+            L.dsv4_dual_drop.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            L.dsv4_dual_pos.restype = ctypes.c_int
+            L.dsv4_dual_pos.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            L.dsv4_dual_used.restype = ctypes.c_int
+            L.dsv4_dual_used.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            L.dsv4_dual_end.restype = ctypes.c_int
+            L.dsv4_dual_end.argtypes = [ctypes.c_void_p]
         self.h = L.dsv4_create(args.encode())
         if not self.h:
             raise RuntimeError("dsv4_create failed (see the messages above)")
@@ -259,6 +278,40 @@ class CLib:
         if n == -2:   # (nothing fed: the held conversation stays as it was)
             raise CtxNoRoom("no VRAM for this request's context K/V (another process took it; a smaller --max-ctx avoids it)")
         return [self.out[i] for i in range(n)]
+
+    # [dsv4-conc-p2] 双激活（阶段 2，P2-A）：两个槽各持一条序列。负码原样返回，调度器据此回退时间切片
+    # （-2 = CtxNoRoom → 该请求回退/失败，绝不 500；-3 = 引擎还持有序列；-7 = 采样式解码；-11/-13/-18 = 槽位拒绝）
+    def dual_begin(self):
+        return self.L.dsv4_dual_begin(self.h) if self.has_dual else -100
+
+    def dual_prefill(self, slot, ids, cache=True):
+        if not self.has_dual:
+            return -100, 0
+        if not cache:
+            self.L.dsv4_set_nocache(self.h)   # (dual_prefill 内部本来就不复用，这里只保持语义一致)
+        a = (ctypes.c_int * len(ids))(*ids)
+        reuse = ctypes.c_int(0)
+        t = self.L.dsv4_dual_prefill(self.h, int(slot), a, len(ids), ctypes.byref(reuse))
+        return t, reuse.value
+
+    def dual_step(self, slot, cap=32):
+        """-> (tokens, code)；code > 0 = 本 pass 的 token 数，-2 = 本请求的 ctx 放不下（回退/失败）"""
+        if not self.has_dual:
+            return [], -100
+        n = self.L.dsv4_dual_step(self.h, int(slot), self.out, max(1, min(32, cap)))
+        return ([self.out[i] for i in range(n)] if n > 0 else []), n
+
+    def dual_drop(self, slot):
+        return self.L.dsv4_dual_drop(self.h, int(slot)) if self.has_dual else -100
+
+    def dual_pos(self, slot):
+        return self.L.dsv4_dual_pos(self.h, int(slot)) if self.has_dual else -1
+
+    def dual_used(self, slot):
+        return bool(self.L.dsv4_dual_used(self.h, int(slot))) if self.has_dual else False
+
+    def dual_end(self):
+        return self.L.dsv4_dual_end(self.h) if self.has_dual else -100
 
     def step_logits(self):   # [shared-srv] feeds the pending token (no drafts); its step's logits [V] (None: context full)
         if not hasattr(self, "_lg"):

@@ -57,6 +57,16 @@ struct H {
     long n_saved = 0, n_loaded = 0, n_dropped = 0, n_skipped = 0;
     int nocache = 0;
     int keep_ring = 0;   // [dsv4-conc-p1] archive 的 park 是否把窗口环留在其槽位上（默认 0 = 环随 blob 走，旧行为逐位不变）
+    // [dsv4-conc-p2] 双激活（阶段 2）：两个槽各持一条序列的账本（toks/next/snap/steering/live），与引擎每槽状态
+    // 一一对应。dual_on 时上面的 toks/next/snap/hsel/live 只当“当前绑定槽”的镜像（每次调用前后 bind/store）。
+    struct DHold {
+        std::vector<int> toks, snap;
+        int next = -1;
+        SteerSel sel;
+        int live = 0;
+        int used = 0;
+    } ds[2];
+    int dual_on = 0;
     long steps = 0;            // the next start reuses nothing (one shot; cache_prompt false)
     // [dsv4-steer] activation steering (src/steer.h; QE_STEER / QE_STEER_DIR / QE_STEER_DEFAULT read at dsv4_create):
     // the loaded vectors, the server default, their info JSON; sel = the next start's selection (qe_set_steering_ex),
@@ -260,6 +270,25 @@ void arch_prune(H* h) {
 }
 // [dsv4-steer] the engine's passes run with this selection (no-op when unchanged)
 void apply(H* h, const SteerSel& s) { set_steer(h->e, s.vec, s.mode, s.lo, s.hi, s.scale); }
+// [dsv4-conc-p2] 双激活：把槽的账本装进 H 的现有字段 / 把现有字段写回槽（每次 dual 调用前后各一次）
+void h_bind_slot(H* h, int s) {
+    h->toks = h->ds[s].toks;
+    h->next = h->ds[s].next;
+    h->snap = h->ds[s].snap;
+    h->hsel = h->ds[s].sel;
+    h->live = h->ds[s].live;
+}
+void h_store_slot(H* h, int s) {
+    h->ds[s].toks = h->toks;
+    h->ds[s].next = h->next;
+    h->ds[s].snap = h->snap;
+    h->ds[s].sel = h->hsel;
+    h->ds[s].live = h->live;
+    h->ds[s].used = 1;
+}
+void h_clear_slot(H* h, int s) {
+    h->ds[s] = H::DHold();
+}
 }  // namespace
 
 extern "C" {
@@ -840,6 +869,99 @@ int dsv4_slot_pair(void* p) { return slot_pair(((H*)p)->e); }
 // [dsv4-conc-p2] 双激活（阶段 2）：开/关两序列驻留，以及换槽（换槽 = 标量 + 跨 pass 小状态缓冲的指针切换）
 int dsv4_set_dual(void* p, int on) { return dual_enable(((H*)p)->e, on != 0); }
 int dsv4_use_slot(void* p, int slot) { return slot_use(((H*)p)->e, slot); }
+// [dsv4-conc-p2] 双激活 API（阶段 2，P2-A）：begin → 两个槽各 prefill 一条 → dual_step 按槽交替 → drop/end。
+// 适用边界：greedy（samp_on == false）、无双图、无 Engram NVMe 表；不满足时返回负码，调用方回退时间切片。
+// 错误码：-1 参数/未 begin；-2 该槽已有序列（先 drop）；-3 begin 时引擎还持有序列（先 park）；-7 采样式解码
+// 与双激活不兼容；-10+r 引擎拒绝（-11 非环模式 / -13 驻留环 / -18 槽有活序列）；-20+r 换槽失败。
+int dsv4_dual_begin(void* p) {
+    H* h = (H*)p;
+    h->wait();
+    if (h->dual_on) return 0;
+    if (!h->toks.empty() || engine_pos(h->e) > 0) return -3;   // 先 park 现有序列（引擎须空闲）
+    const int r = dual_enable(h->e, true);
+    if (r != 0) {
+        fprintf(stderr, "[dsv4] dual active refused (%d)\n", r);
+        return r;
+    }
+    h->dual_on = 1;
+    return 0;
+}
+int dsv4_dual_prefill(void* p, int slot, const int* ids, int n, int* reuse_out) {
+    H* h = (H*)p;
+    h->wait();
+    if (!h->dual_on || slot < 0 || slot > 1) return -1;
+    if (h->ds[slot].used) return -2;   // 该槽已有序列：先 dual_drop
+    if (sampling_on(h->e)) {   // 采样块/emit 是全引擎一份：双激活限 greedy
+        fprintf(stderr, "[dsv4] dual active needs greedy decoding (sampling on)\n");
+        return -7;
+    }
+    if (n < 1 || n + 16 > h->o.maxctx) return -1;
+    const int r = set_slot_pair(h->e, slot);   // dual 下 = slot_new：切槽 + 清该槽字段 + 分区基点
+    if (r != 0) return -10 + r;
+    h_bind_slot(h, slot);   // 新序列：空账本
+    const int nc = h->nocache;
+    h->nocache = 1;         // 不复用、不归档：双激活的序列必须驻留
+    const int t = start_safe(h, ids, n, reuse_out, false);
+    h->nocache = nc;
+    if (t >= 0) {
+        h_store_slot(h, slot);
+        slot_commit(h->e, slot);   // 引擎：状态进影子 + slot_live/ready
+    } else {
+        h_clear_slot(h, slot);
+        h->toks.clear();
+        h->next = -1;
+        h->snap.clear();
+        h->live = 0;
+        slot_release(h->e, slot);
+    }
+    return t;
+}
+int dsv4_dual_step(void* p, int slot, int* out, int cap) {
+    H* h = (H*)p;
+    if (!h->dual_on || slot < 0 || slot > 1 || !h->ds[slot].used) return -1;
+    if (sampling_on(h->e)) return -7;
+    h->wait();
+    h_bind_slot(h, slot);
+    const int r = slot_use(h->e, slot);   // 换到该槽（标量 + 跨 pass 小状态指针）
+    if (r != 0) {
+        h_store_slot(h, slot);
+        return -20 + r;
+    }
+    const int n = dsv4_step(p, out, cap);
+    h_store_slot(h, slot);
+    return n;
+}
+int dsv4_dual_drop(void* p, int slot) {
+    H* h = (H*)p;
+    if (!h->dual_on || slot < 0 || slot > 1 || !h->ds[slot].used) return -1;
+    h->wait();
+    h_bind_slot(h, slot);
+    const int r = slot_use(h->e, slot);
+    if (r == 0) reset(h->e);   // dual 下 reset 只清本槽（释放本槽的 run，另一槽不受影响）
+    h_clear_slot(h, slot);
+    slot_release(h->e, slot);
+    h->toks.clear();
+    h->next = -1;
+    h->snap.clear();
+    h->live = 0;
+    return r;
+}
+int dsv4_dual_pos(void* p, int slot) {
+    H* h = (H*)p;
+    if (slot < 0 || slot > 1 || !h->ds[slot].used) return -1;
+    return (int)h->ds[slot].toks.size();
+}
+int dsv4_dual_used(void* p, int slot) { return (slot >= 0 && slot <= 1) ? ((H*)p)->ds[slot].used : 0; }
+int dsv4_dual_end(void* p) {
+    H* h = (H*)p;
+    h->wait();
+    if (!h->dual_on) return 0;
+    for (int s = 0; s < 2; s++)
+        if (h->ds[s].used) return -2;   // 先把两个槽 drop
+    const int r = dual_enable(h->e, false);
+    if (r == 0) h->dual_on = 0;
+    return r;
+}
 // [dsv4-conc-p1] archive 的 park 模式：1 = 窗口环留在槽位上（零拷贝切换；只有两条序列能这样驻留，
 // 第 3 条要占槽时它的 blob 会失效并被拒绝恢复 = 丢缓存项，不会读错状态）
 void dsv4_set_keep_ring(void* p, int on) { ((H*)p)->keep_ring = on != 0; }
