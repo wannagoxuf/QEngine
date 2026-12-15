@@ -3549,7 +3549,7 @@ Engine* create(const Options& opt) {
             c.ones = (float*)dmalloc(C * 4);
             DCK(cudaMemcpy(c.ones, one.data(), C * 4, cudaMemcpyHostToDevice));
         }
-        c.deq_elems = (size_t)4096 * 8192;
+        c.deq_elems = (size_t)4096 * 16384;   // [dsv4-nc2] 32 头/卡的 attn split 反量化 ~56.6M > 33.5M（16 头账）
         if (!bw) {   // prefill only
             c.deq = (bf16*)dmalloc(c.deq_elems * 2);
             c.w13 = (bf16*)dmalloc((size_t)2 * INTER * D * 2);
