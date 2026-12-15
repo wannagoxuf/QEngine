@@ -3253,7 +3253,7 @@ Engine* create(const Options& opt) {
             for (int j = 0; j < NC; j++) {
                 if (j != k && !can_peer(k, j)) all = false;
             }
-        E->asplit = all && !p2p_fail;
+        E->asplit = all && !p2p_fail && !getenv("DSV4_NOASPLIT");   // [dsv4-nc2] 实验开关：头切协议（attn_share/hsplit）是 3/4 卡假设，NC=2 走层切基础路径
         // (GGUF pool mode only: its splits exchange through LL12 receive words and staged copies alone)
         E->hostx = !E->asplit && NC >= 3 && !o.gguf_dir.empty() && !getenv("DSV4_NOHOSTX");
         if (E->hostx) E->asplit = true;
