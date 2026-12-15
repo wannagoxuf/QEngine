@@ -2916,6 +2916,13 @@ static void hand_off_pp(Engine* E, Card& c, Card& p, int n, int r0, cudaEvent_t 
             fprintf(stderr, "[matrix %s] copy=%s sync=%s\n", ci ? "src+81920" : "src+0",
                     cudaGetErrorString(e__), cudaGetErrorString(e2__));
         }
+        {   // [dsv4-nc2 调试] stream 归属检验：c1.st + dst+81920 的 D2D
+            cudaError_t e__ = cudaMemcpyAsync((void*)dp1, (const void*)sp0, 81920, cudaMemcpyDeviceToDevice, c1.st);
+            cudaError_t e2__ = cudaDeviceSynchronize();
+            fprintf(stderr, "[matrix c1.st+81920] copy=%s sync=%s\n",
+                    cudaGetErrorString(e__), cudaGetErrorString(e2__));
+            cudaGetLastError();
+        }
         cudaGetLastError();
     }
     cudaError_t e1__ = cudaMemcpyAsync(c.pre + o1, p.pre + o1, b1, cudaMemcpyDeviceToDevice, c.st);
