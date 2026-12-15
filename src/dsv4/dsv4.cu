@@ -1051,6 +1051,7 @@ public:
     // 适用边界：graph 关闭、无 Engram NVMe 表、双请求 greedy；不满足时 dual_enable 拒绝。
     bool dual = false;
     bool slot_ready[2] = {false, false};   // ss[s] 是否装过序列状态（dual 下由 store/load 维护）
+    bool slot_live[2] = {false, false};    // ss[s] 对应的槽是否有一条**活**序列（park 清、prefill/load 置）
     struct SeqState {
         std::vector<int> toks;
         int pos = 0, cone_min = 0, xpend_until = 0;
@@ -6840,6 +6841,8 @@ int dual_enable(Engine* E, bool on) {
 // 新序列从分区基点重新起 run（ares = 0 → 首次 reserve 落到 dual_part_base）。
 static int slot_new(Engine* E, int slot) {
     if (!E->dual || slot < 0 || slot > 1) return -1;
+    if (E->slot_live[slot]) return -8;   // 该槽还有活序列：先 park（否则它的状态/run 会被新序列覆盖）
+    if (E->ring_owner[slot] != -1) return -3;   // 驻留环属于某条 parked id
     if (slot != E->active_slot_pair) {
         slot_state_store(E, E->active_slot_pair);
         E->active_slot_pair = slot;
@@ -13006,6 +13009,7 @@ int seq_park_ex(Engine* E, std::vector<uint8_t>& out, bool keep_ring) {
     if (E->dual) {   // [dsv4-conc-p2] 该槽已无序列：影子作废、run 计数清零（页已归 rid，reset 的 kv_release 不动它们）
         const int s = cur_slot(E);
         E->slot_ready[s] = false;
+        E->slot_live[s] = false;
         for (int si = 0; si < 4; si++) E->ss[s].ares[si] = 0;
     }
     reset(E);
@@ -13045,9 +13049,10 @@ size_t seq_res_host(Engine* E, int id) {
 int set_slot_pair(Engine* E, int slot) {
     if (slot < 0 || slot > 1 || !g_kring) return -1;
     if (slot == 1 && !E->L[0].kvw1) return -1;
+    // [dsv4-conc-p2] 双激活：可以切到目标槽开新序列（另一槽的活序列保持驻留），不需要引擎"无序列"
+    if (E->dual) return slot_new(E, slot);
     if (E->pos > 0) return -2;
     if (E->ring_owner[slot] != -1) return -3;
-    if (E->dual) return slot_new(E, slot);   // [dsv4-conc-p2] 双激活：同步影子/缓冲/槽位，不直接改指针
     E->active_slot_pair = slot;
     logf_("concurrency: new sequence bound to window ring slot %d\n", slot);
     return 0;
@@ -13184,7 +13189,10 @@ static int seq_load_i(Engine* E, const std::vector<uint8_t>& in, int rid) {
     // [dsv4-conc-p1] 恢复到序列自己的槽位（不跨槽搬环；keep_ring 的环本来就在槽上，这里只是指针选择）
     E->active_slot_pair = h.ring_slot == 1 ? 1 : 0;
     if (h.ring_live) E->ring_owner[h.ring_slot] = -1;   // 驻留环已归属这条活跃序列（不再属于 parked id）
-    if (E->dual) slot_state_store(E, E->active_slot_pair);   // [dsv4-conc-p2] 装载后的状态进影子，供换槽
+    if (E->dual) {
+        slot_state_store(E, E->active_slot_pair);   // [dsv4-conc-p2] 装载后的状态进影子，供换槽
+        E->slot_live[E->active_slot_pair] = true;
+    }
     seq_moved(E);
     return E->pos;
 }
