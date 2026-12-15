@@ -2891,6 +2891,14 @@ static void hand_off_pp(Engine* E, Card& c, Card& p, int n, int r0, cudaEvent_t 
     DCK(cudaStreamWaitEvent(c.st, evP, 0));
     cudaError_t e0__ = cudaMemcpyAsync(c.h + o0, p.h + o0, b0, cudaMemcpyDeviceToDevice, c.st);
     fprintf(stderr, "[hop] h: %s\n", cudaGetErrorString(e0__));
+    {   // [dsv4-nc2 调试] B 段 pre 的指针属性对拍
+        cudaPointerAttributes paC{}, paP{};
+        cudaPointerGetAttributes(&paC, c.pre + o1);
+        cudaPointerGetAttributes(&paP, p.pre + o1);
+        fprintf(stderr, "[pre-attr] dst type=%d dev=%d | src type=%d dev=%d | 当前设备=%d\n",
+                paC.type, paC.device, paP.type, paP.device, (int)c.dev);
+        cudaGetLastError();
+    }
     cudaError_t e1__ = cudaMemcpyAsync(c.pre + o1, p.pre + o1, b1, cudaMemcpyDeviceToDevice, c.st);
     fprintf(stderr, "[hop] pre: %s | o1=%zu b1=%zu | c.pre=%p(c.dev=%d) p.pre=%p(p.dev=%d) | HC=%d\n",
             cudaGetErrorString(e1__), o1, b1, (void*)c.pre, c.dev, (void*)p.pre, p.dev, HC);
