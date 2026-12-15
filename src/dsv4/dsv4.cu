@@ -272,6 +272,13 @@ struct Card {
     float *tail_kv[4] = {}, *tail_sc[4] = {};    // ratio-2 compressor tail row (source owner card)
     float *sv_kv[4] = {}, *sv_sc[4] = {};        // DSpark: compressor input rows of the last verify pass (rollback)
     float *snap_kv[4] = {}, *snap_sc[4] = {};    // [dsv4-srv-pesnap] ratio-2 tail row at the snapshot position
+    // [dsv4-conc-p2] 每序列（slot）的跨 pass 状态缓冲：slot 0 = 上面的原指针（原位不动，单序列逐位不变）；
+    // slot 1 在 dual_enable 时分配。每 pass 的工作缓冲（phase/part/sel/…）仍共享——串行交替下它们只在
+    // 单个 pass 内有意义；真重叠（P2-B）再按同一 struct 扩展。
+    struct SlotBufs {
+        float *tail_kv[4] = {}, *tail_sc[4] = {}, *snap_kv[4] = {}, *snap_sc[4] = {}, *sv_kv[4] = {}, *sv_sc[4] = {};
+        float* d_mh = nullptr;   // DSpark 草稿主隐（末卡）
+    } sb[2];
     // DSpark (last card): main hidden of the target layers [WIN][3 * 5120], main_x, draft embeddings, results
     float *d_mh = nullptr, *d_mx = nullptr, *d_zero = nullptr, *d_conf = nullptr, *d_embf = nullptr;
     bf16* d_demb = nullptr;
@@ -1038,6 +1045,31 @@ public:
     // [dsv4-conc-p1] 槽位归属：!= -1 = 某条 parked 序列的窗口环仍驻留该槽（seq_park 的 keep_ring 模式）。
     // 新建序列要占用该槽前必须先 seq_res_free(id)（或由 set_slot_pair 拒绝）：环没进 blob，槽被覆盖即不可恢复。
     int ring_owner[2] = {-1, -1};   // （两个元素都显式写出：不玩"位置即语义"的聚合初始化）
+    // [dsv4-conc-p2] 双激活（阶段 2，P2-A）：两条活跃序列各占一个窗口环槽位。每序列的**标量**状态放在
+    // ss[2]（换槽 = 标量赋值 + toks 交换，O(1)，不搬 GPU 数据）。dual=false（默认）时 ss 不参与任何路径 →
+    // 单序列行为逐位不变（硬验收）。每序列的 GPU 小状态（tail/snap/sv 行、草稿主隐 d_mh）见 Card::sb[2]。
+    // 适用边界：graph 关闭、无 Engram NVMe 表、双请求 greedy；不满足时 dual_enable 拒绝。
+    bool dual = false;
+    bool slot_ready[2] = {false, false};   // ss[s] 是否装过序列状态（dual 下由 store/load 维护）
+    struct SeqState {
+        std::vector<int> toks;
+        int pos = 0, cone_min = 0, xpend_until = 0;
+        bool xcone_prev = false, have_draft = false, mh39_done = false;
+        int snap_req = -1, snap_pos = -1, snap_cone = 0;
+        int snap_got[4] = {0, 0, 0, 0};
+        int mh_pos0 = 0, mh_n = 0;
+        int sv_base[4] = {0, 0, 0, 0}, sv_m[4] = {0, 0, 0, 0}, sv_pb[4] = {0, 0, 0, 0}, sv_pm[4] = {0, 0, 0, 0};
+        int sv_pass = -1;
+        int tc[4] = {0, 0, 0, 0}, tail_n[4] = {0, 0, 0, 0};
+        int ab[4] = {0, 0, 0, 0}, ares[4] = {0, 0, 0, 0};
+        bool ds_plain = true, ds_probe = false;
+        int ds_cnt = 0, lk_hold = 0;
+        double ds_ms_spec = 0, ds_ms_plain = 0, ds_wms = 0, ds_wtok = 0, ds_lam = 0;
+        int st_vec = -1, st_mode = 0, st_lo = 0, st_hi = -1;
+        float st_sc = 1.f;
+        int drafts[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        float dconf[8] = {0, 0, 0, 0, 0, 0, 0, 0}, dstat[16] = {};
+    } ss[2];
     int dyn_clock = 0;
     int seed_dc = 0;                    // [dsv4-rel-tierreset]
     float seed_swap_credit = 0.f, seed_nv_credit = 0.f;   // review rel3 H1: the admission rate limiters too
@@ -1197,6 +1229,9 @@ public:
     int dump_step = -1;          // -1: prefill dumps (when o.dump set), >= 0: decode step index
 };
 
+// [dsv4-conc-p2] 当前激活的窗口环槽位（0/1；把脏值收敛到 0）。放在 Engine 之后、KV 池与 prefill 之前，
+// 因为 kv_reserve/kv_take 的分区分支也要用。
+static inline int cur_slot(const Engine* E) { return E->active_slot_pair == 1 ? 1 : 0; }
 // review r9 H1: global slot g lies in its card's borrowable tail (overwritten by long prefills): its expert must stay in
 // the pool (evicted / restored by borrow_ws), so the memory guard and the host RAM plan never make it static
 static bool in_tail(const Engine* E, int g) {
@@ -5789,6 +5824,10 @@ static int kv_pick(Engine* E, int si, int self) {
     }
     return best;
 }
+// [dsv4-conc-p2] 双激活的 compressed K/V 分区：每条活跃序列独占 [s·half, (s+1)·half) 的页（half = kvP/2）。
+// 分区是"两 run 不重叠"的硬保证：增长只会撞到分区边界（抛 CtxNoRoom，由调度回退时间切片），永不静默踩另一条序列。
+static inline int dual_part_pages(const Engine* E, int si) { return E->kvP[si] / 2; }
+static inline int dual_part_base(const Engine* E, int si, int slot) { return (slot == 1) ? E->kvP[si] / 2 : 0; }
 static void kv_dev_sync(Engine* E) {
     for (auto& c : E->cards) {
         DevGuard dg(c.dev);
@@ -6430,13 +6469,29 @@ static void kv_reserve_rows(Engine* E, const int rows[4]) {
         if (fresh && fits) lz_shrink(E, E->lz_seed, false);   // [dsv4-rel8-giveback] no synchronous expert restore here; --tier-reset: no hold (re-review M1)
         for (int si = 0; si < 4; si++) {
             const int need = std::min(E->kvcap[si], (std::max(rows[si], 1) + KVPG - 1) / KVPG);
-            top[si] = (E->ares[si] ? E->ab[si] : kv_pick(E, si, 0)) + need;
+            top[si] = (E->ares[si] ? E->ab[si] : (E->dual ? dual_part_base(E, si, cur_slot(E)) : kv_pick(E, si, 0))) + need;
         }
         if (!lz_ensure(E, top, rows[3]))   // [kb-dsv4-ctxgrow] the request fails, the engine goes on (was a DCHECK abort)
             throw CtxNoRoom("context of " + std::to_string(rows[3]) + " positions: no VRAM for its K/V (a smaller --max-ctx avoids it)");
     }
     for (int si = 0; si < 4; si++) {
         const int need = std::min(E->kvcap[si], (std::max(rows[si], 1) + KVPG - 1) / KVPG);
+        if (E->dual) {   // [dsv4-conc-p2] 分区：每条活跃序列的 run 从固定的分区起头，增长不越过分区
+            const int pb = dual_part_base(E, si, cur_slot(E)), cap = dual_part_pages(E, si);
+            if (need > cap)   // 两条序列的 ctx 之和放不下 → 请求方回退时间切片（server 的容量门依据）
+                throw CtxNoRoom("dual active: a context of " + std::to_string(rows[3]) +
+                                " positions does not fit the half K/V pool (" + std::to_string(cap * KVPG * 2) + " positions)");
+            if (E->ares[si] == 0 && E->ab[si] != pb) {
+                E->ab[si] = pb;
+                rebind = true;
+            }
+            DCHECK(E->ares[si] == 0 || E->ab[si] == pb, "dual active: a run of slot %d left its partition (base %d vs %d)",
+                   cur_slot(E), E->ab[si], pb);
+            if (need <= E->ares[si]) continue;
+            kv_claim(E, si, pb + E->ares[si], need - E->ares[si]);
+            E->ares[si] = need;
+            continue;
+        }
         if (need <= E->ares[si]) continue;
         if (E->ares[si] == 0) {
             const int b = kv_pick(E, si, 0);
@@ -6478,7 +6533,7 @@ void reset(Engine* E) {
     seq_stats_flush(E);
     E->nfwd++;
     E->pos = 0;
-    E->active_slot_pair = 0;   // [dsv4-conc-p1] 新序列默认槽 0（要 slot 1 由 set_slot_pair 在 prefill 前显式选）
+    if (!E->dual) E->active_slot_pair = 0;   // [dsv4-conc-p2] 双激活下 reset 只清本槽，槽位保持
     E->cone_min = 0;   // [dsv4-pf15-cone]
     E->xcone_prev = false;   // [dsv4-xcall]
     E->xpend_until = 0;
@@ -6499,6 +6554,314 @@ void reset(Engine* E) {
     kv_release(E);   // [dsv4-rel4-p2]
     E->snap_req = E->snap_pos = -1;   // [dsv4-srv-pesnap]
     E->sv_pass = -1;
+}
+
+// ---------------------------------------------------------------- [dsv4-conc-p2] 双激活：状态影子与换槽（P2-A）
+// 只清序列字段、不动 KV 池与其他槽：双激活装载被动槽时不能走 reset()（它 kv_release 当前槽的 run）。
+static void seq_clear_fields(Engine* E) {
+    E->nfwd++;   // 捕获图/预取以 nfwd 为代数：换序列必须失效
+    E->pos = 0;
+    E->cone_min = 0;
+    E->xcone_prev = false;
+    E->xpend_until = 0;
+    E->have_draft = false;
+    E->mh_n = 0;
+    E->ds_plain = E_dsplainstart;
+    E->ds_probe = false;
+    E->lk_hold = 0;
+    E->ds_cnt = 0;
+    E->ds_ms_spec = 0;
+    E->ds_wms = E->ds_wtok = 0;
+    E->ds_lam = 0;
+    E->ds_ms_plain = E_dsplainstart ? 0 : E->ds_prior;
+    E->toks.clear();
+    for (int s = 0; s < 4; s++) E->tail_n[s] = E->tc[s] = 0;
+    E->snap_req = E->snap_pos = -1;
+    E->sv_pass = -1;
+}
+// E -> ss[s]（同步点：装载/存盘/park；toks 也拷贝，E 保持有效）
+static void slot_state_store(Engine* E, int s) {
+    Engine::SeqState& q = E->ss[s];
+    q.toks = E->toks;
+    q.pos = E->pos;
+    q.cone_min = E->cone_min;
+    q.xpend_until = E->xpend_until;
+    q.xcone_prev = E->xcone_prev;
+    q.have_draft = E->have_draft;
+    q.mh39_done = E->mh39_done;
+    q.snap_req = E->snap_req;
+    q.snap_pos = E->snap_pos;
+    q.snap_cone = E->snap_cone;
+    for (int i = 0; i < 4; i++) q.snap_got[i] = E->snap_got[i];
+    q.mh_pos0 = E->mh_pos0;
+    q.mh_n = E->mh_n;
+    for (int i = 0; i < 4; i++) {
+        q.sv_base[i] = E->sv_base[i];
+        q.sv_m[i] = E->sv_m[i];
+        q.sv_pb[i] = E->sv_pb[i];
+        q.sv_pm[i] = E->sv_pm[i];
+        q.tc[i] = E->tc[i];
+        q.tail_n[i] = E->tail_n[i];
+        q.ab[i] = E->ab[i];
+        q.ares[i] = E->ares[i];
+    }
+    q.sv_pass = E->sv_pass;
+    q.ds_plain = E->ds_plain;
+    q.ds_probe = E->ds_probe;
+    q.ds_cnt = E->ds_cnt;
+    q.lk_hold = E->lk_hold;
+    q.ds_ms_spec = E->ds_ms_spec;
+    q.ds_ms_plain = E->ds_ms_plain;
+    q.ds_wms = E->ds_wms;
+    q.ds_wtok = E->ds_wtok;
+    q.ds_lam = E->ds_lam;
+    q.st_vec = E->st_vec;
+    q.st_mode = E->st_mode;
+    q.st_lo = E->st_lo;
+    q.st_hi = E->st_hi;
+    q.st_sc = E->st_sc;
+    for (int i = 0; i < 8; i++) {
+        q.drafts[i] = E->drafts[i];
+        q.dconf[i] = E->dconf[i];
+    }
+    for (int i = 0; i < 16; i++) q.dstat[i] = E->dstat[i];
+    E->slot_ready[s] = true;
+}
+// ss[s] -> E（同步点；toks 拷贝。换槽走 slot_states_swap 的 O(1) 路径）
+static void slot_state_load(Engine* E, int s) {
+    const Engine::SeqState& q = E->ss[s];
+    E->toks = q.toks;
+    E->pos = q.pos;
+    E->cone_min = q.cone_min;
+    E->xpend_until = q.xpend_until;
+    E->xcone_prev = q.xcone_prev;
+    E->have_draft = q.have_draft;
+    E->mh39_done = q.mh39_done;
+    E->snap_req = q.snap_req;
+    E->snap_pos = q.snap_pos;
+    E->snap_cone = q.snap_cone;
+    for (int i = 0; i < 4; i++) E->snap_got[i] = q.snap_got[i];
+    E->mh_pos0 = q.mh_pos0;
+    E->mh_n = q.mh_n;
+    for (int i = 0; i < 4; i++) {
+        E->sv_base[i] = q.sv_base[i];
+        E->sv_m[i] = q.sv_m[i];
+        E->sv_pb[i] = q.sv_pb[i];
+        E->sv_pm[i] = q.sv_pm[i];
+        E->tc[i] = q.tc[i];
+        E->tail_n[i] = q.tail_n[i];
+        E->ab[i] = q.ab[i];
+        E->ares[i] = q.ares[i];
+    }
+    E->sv_pass = q.sv_pass;
+    E->ds_plain = q.ds_plain;
+    E->ds_probe = q.ds_probe;
+    E->ds_cnt = q.ds_cnt;
+    E->lk_hold = q.lk_hold;
+    E->ds_ms_spec = q.ds_ms_spec;
+    E->ds_ms_plain = q.ds_ms_plain;
+    E->ds_wms = q.ds_wms;
+    E->ds_wtok = q.ds_wtok;
+    E->ds_lam = q.ds_lam;
+    E->st_vec = q.st_vec;
+    E->st_mode = q.st_mode;
+    E->st_lo = q.st_lo;
+    E->st_hi = q.st_hi;
+    E->st_sc = q.st_sc;
+    for (int i = 0; i < 8; i++) {
+        E->drafts[i] = q.drafts[i];
+        E->dconf[i] = q.dconf[i];
+    }
+    for (int i = 0; i < 16; i++) E->dstat[i] = q.dstat[i];
+}
+// 跨 pass 的小状态缓冲按槽绑定（slot 0 = 原指针，单序列逐位不变）
+static void slot_bufs_bind(Engine* E, int s) {
+    for (auto& c : E->cards) {
+        for (int si = 0; si < 4; si++) {
+            c.tail_kv[si] = c.sb[s].tail_kv[si];
+            c.tail_sc[si] = c.sb[s].tail_sc[si];
+            c.snap_kv[si] = c.sb[s].snap_kv[si];
+            c.snap_sc[si] = c.sb[s].snap_sc[si];
+            c.sv_kv[si] = c.sb[s].sv_kv[si];
+            c.sv_sc[si] = c.sb[s].sv_sc[si];
+        }
+        c.d_mh = c.sb[s].d_mh;
+    }
+}
+// 换槽：把当前（a）换出到 ss[a]，再换入 ss[b]；toks 交换 O(1)，其余为标量赋值（不搬 GPU 数据）
+static void slot_states_swap(Engine* E, int a, int b) {
+    Engine::SeqState& A = E->ss[a];
+    Engine::SeqState& B = E->ss[b];
+    A.toks.swap(E->toks);   // 换出 a：E 的 toks 进 A
+    A.pos = E->pos;
+    A.cone_min = E->cone_min;
+    A.xpend_until = E->xpend_until;
+    A.xcone_prev = E->xcone_prev;
+    A.have_draft = E->have_draft;
+    A.mh39_done = E->mh39_done;
+    A.snap_req = E->snap_req;
+    A.snap_pos = E->snap_pos;
+    A.snap_cone = E->snap_cone;
+    for (int i = 0; i < 4; i++) A.snap_got[i] = E->snap_got[i];
+    A.mh_pos0 = E->mh_pos0;
+    A.mh_n = E->mh_n;
+    for (int i = 0; i < 4; i++) {
+        A.sv_base[i] = E->sv_base[i];
+        A.sv_m[i] = E->sv_m[i];
+        A.sv_pb[i] = E->sv_pb[i];
+        A.sv_pm[i] = E->sv_pm[i];
+        A.tc[i] = E->tc[i];
+        A.tail_n[i] = E->tail_n[i];
+        A.ab[i] = E->ab[i];
+        A.ares[i] = E->ares[i];
+    }
+    A.sv_pass = E->sv_pass;
+    A.ds_plain = E->ds_plain;
+    A.ds_probe = E->ds_probe;
+    A.ds_cnt = E->ds_cnt;
+    A.lk_hold = E->lk_hold;
+    A.ds_ms_spec = E->ds_ms_spec;
+    A.ds_ms_plain = E->ds_ms_plain;
+    A.ds_wms = E->ds_wms;
+    A.ds_wtok = E->ds_wtok;
+    A.ds_lam = E->ds_lam;
+    A.st_vec = E->st_vec;
+    A.st_mode = E->st_mode;
+    A.st_lo = E->st_lo;
+    A.st_hi = E->st_hi;
+    A.st_sc = E->st_sc;
+    for (int i = 0; i < 8; i++) {
+        A.drafts[i] = E->drafts[i];
+        A.dconf[i] = E->dconf[i];
+    }
+    for (int i = 0; i < 16; i++) A.dstat[i] = E->dstat[i];
+    B.toks.swap(E->toks);   // 换入 b：B 的 toks 进 E
+    E->pos = B.pos;
+    E->cone_min = B.cone_min;
+    E->xpend_until = B.xpend_until;
+    E->xcone_prev = B.xcone_prev;
+    E->have_draft = B.have_draft;
+    E->mh39_done = B.mh39_done;
+    E->snap_req = B.snap_req;
+    E->snap_pos = B.snap_pos;
+    E->snap_cone = B.snap_cone;
+    for (int i = 0; i < 4; i++) E->snap_got[i] = B.snap_got[i];
+    E->mh_pos0 = B.mh_pos0;
+    E->mh_n = B.mh_n;
+    for (int i = 0; i < 4; i++) {
+        E->sv_base[i] = B.sv_base[i];
+        E->sv_m[i] = B.sv_m[i];
+        E->sv_pb[i] = B.sv_pb[i];
+        E->sv_pm[i] = B.sv_pm[i];
+        E->tc[i] = B.tc[i];
+        E->tail_n[i] = B.tail_n[i];
+        E->ab[i] = B.ab[i];
+        E->ares[i] = B.ares[i];
+    }
+    E->sv_pass = B.sv_pass;
+    E->ds_plain = B.ds_plain;
+    E->ds_probe = B.ds_probe;
+    E->ds_cnt = B.ds_cnt;
+    E->lk_hold = B.lk_hold;
+    E->ds_ms_spec = B.ds_ms_spec;
+    E->ds_ms_plain = B.ds_ms_plain;
+    E->ds_wms = B.ds_wms;
+    E->ds_wtok = B.ds_wtok;
+    E->ds_lam = B.ds_lam;
+    E->st_vec = B.st_vec;
+    E->st_mode = B.st_mode;
+    E->st_lo = B.st_lo;
+    E->st_hi = B.st_hi;
+    E->st_sc = B.st_sc;
+    for (int i = 0; i < 8; i++) {
+        E->drafts[i] = B.drafts[i];
+        E->dconf[i] = B.dconf[i];
+    }
+    for (int i = 0; i < 16; i++) E->dstat[i] = B.dstat[i];
+}
+// 开启/关闭双激活。返回 0 = 成功；-4 = 与单序列 step graph 互斥；-5 = 当前槽有活跃序列（关不掉）；
+// 分配失败/不支持的组合由调用方（server）先判（eg_nvme / sampling / pipe）。
+int dual_enable(Engine* E, bool on) {
+    if (on) {
+        if (E->dual) return 0;
+        if (E->graph) return -4;   // graph 捕获绑定单序列缓冲：双激活下必须关（P2-B 再谈双图）
+        if (E->pos > 0) return -6;   // 还有活跃序列：先 park/reset，再开双激活（分区从新序列起算）
+        for (auto& c : E->cards) {   // slot 0 = 现有指针（原位不动）
+            for (int si = 0; si < 4; si++) {
+                c.sb[0].tail_kv[si] = c.tail_kv[si];
+                c.sb[0].tail_sc[si] = c.tail_sc[si];
+                c.sb[0].snap_kv[si] = c.snap_kv[si];
+                c.sb[0].snap_sc[si] = c.snap_sc[si];
+                c.sb[0].sv_kv[si] = c.sv_kv[si];
+                c.sb[0].sv_sc[si] = c.sv_sc[si];
+            }
+            c.sb[0].d_mh = c.d_mh;
+        }
+        size_t bytes = 0;   // slot 1 的跨 pass 小状态（每卡 ~176 KB，末卡 + d_mh 7.9 MB）
+        for (auto& c : E->cards) {
+            DevGuard dg(c.dev);   // 缓冲必须落在该卡上（dmalloc/cudaMemset 用当前设备）
+            for (int si = 0; si < 4; si++) {
+                c.sb[1].tail_kv[si] = (float*)dmalloc(HD * 4);
+                c.sb[1].tail_sc[si] = (float*)dmalloc(HD * 4);
+                c.sb[1].snap_kv[si] = (float*)dmalloc(HD * 4);
+                c.sb[1].snap_sc[si] = (float*)dmalloc(HD * 4);
+                DCK(cudaMemset(c.sb[1].tail_kv[si], 0, HD * 4));
+                DCK(cudaMemset(c.sb[1].tail_sc[si], 0, HD * 4));
+                DCK(cudaMemset(c.sb[1].snap_kv[si], 0, HD * 4));
+                DCK(cudaMemset(c.sb[1].snap_sc[si], 0, HD * 4));
+                bytes += HD * 4 * 4;
+                if (E->o.dspark) {
+                    c.sb[1].sv_kv[si] = (float*)dmalloc((size_t)(MAXR + 1) * HD * 4);
+                    c.sb[1].sv_sc[si] = (float*)dmalloc((size_t)(MAXR + 1) * HD * 4);
+                    DCK(cudaMemset(c.sb[1].sv_kv[si], 0, (size_t)(MAXR + 1) * HD * 4));
+                    DCK(cudaMemset(c.sb[1].sv_sc[si], 0, (size_t)(MAXR + 1) * HD * 4));
+                    bytes += (size_t)(MAXR + 1) * HD * 4 * 2;
+                }
+            }
+            if (E->o.dspark && &c == &E->cards.back()) {
+                c.sb[1].d_mh = (float*)dmalloc((size_t)WIN * 3 * D * 4);
+                DCK(cudaMemset(c.sb[1].d_mh, 0, (size_t)WIN * 3 * D * 4));
+                bytes += (size_t)WIN * 3 * D * 4;
+            }
+        }
+        E->dual = true;
+        slot_state_store(E, E->active_slot_pair);   // 当前序列进它自己的槽
+        logf_("dual active: two sequences resident (per-slot state %.1f MB/card, K/V pool split in halves)\n",
+              bytes / (double)(1 << 20));
+        return 0;
+    }
+    if (!E->dual) return 0;
+    if (E->slot_ready[1]) return -5;   // 槽 1 还装着序列（先 park/结束），否则它的 run 会失去归属
+    E->dual = false;
+    slot_bufs_bind(E, 0);
+    return 0;
+}
+// 为一条**新**序列准备槽位（dual）：保存当前活跃序列、切到目标槽、清该槽的序列字段（不动任何 run 的页）。
+// 新序列从分区基点重新起 run（ares = 0 → 首次 reserve 落到 dual_part_base）。
+static int slot_new(Engine* E, int slot) {
+    if (!E->dual || slot < 0 || slot > 1) return -1;
+    if (slot != E->active_slot_pair) {
+        slot_state_store(E, E->active_slot_pair);
+        E->active_slot_pair = slot;
+        slot_bufs_bind(E, slot);
+    }
+    E->slot_ready[slot] = false;
+    seq_clear_fields(E);
+    for (int si = 0; si < 4; si++) E->ares[si] = 0;
+    kv_bind(E);
+    logf_("dual active: a new sequence takes window ring slot %d (K/V partition %s)\n", slot, slot ? "high" : "low");
+    return 0;
+}
+// 换到槽 s（只在 dual 下有效）：两个槽都必须装过序列
+int slot_use(Engine* E, int slot) {
+    if (slot < 0 || slot > 1) return -1;
+    if (slot == E->active_slot_pair) return 0;
+    if (!E->dual || !E->slot_ready[slot]) return -2;
+    slot_states_swap(E, E->active_slot_pair, slot);
+    E->active_slot_pair = slot;
+    slot_bufs_bind(E, slot);
+    kv_bind(E);   // src 视图按本槽的 ab 重绑（ab 已随标量换入）
+    return 0;
 }
 
 // ---------------------------------------------------------------- forward pieces
@@ -7085,8 +7448,6 @@ static bool x2q_on(const Engine* E, const Layer& W, int n) {
 static inline bf16* slot_kvw(const Layer& W, int slot) { return slot == 1 && W.kvw1 ? W.kvw1 : W.kvw; }
 static inline bf16* slot_kvsnap(const Layer& W, int slot) { return slot == 1 && W.kvsnap1 ? W.kvsnap1 : W.kvsnap; }
 static inline bf16* slot_ring(const Layer::AShare& A, int slot) { return slot == 1 && A.ring1 ? A.ring1 : A.ring; }
-// 当前序列的槽位（把 0/1 之外的脏值收敛到 0：只有两个槽）
-static inline int cur_slot(const Engine* E) { return E->active_slot_pair == 1 ? 1 : 0; }
 // R9: one card's share in 3 stages (0: wq_b; 1: rope, attention, wo_a, X2 push; 2: X2 pulls, wo_b, X3 push); attn_split
 // issues each stage on all cards before the next, so no card waits for the host to enqueue another card's whole share
 // (nsys R9: the owner's share started ~65 us after its X1 push)
@@ -12513,20 +12874,24 @@ static int kv_take(Engine* E, int rid) {
     if (E->lz) {   // every destination's pages + the rope of its positions mapped first, in one growth (review rel7 L3,
         int top[4] = {-1, -1, -1, -1};   // kb re-review M1': a later source's failure after an earlier one moved)
         for (int si = 0; si < 4; si++)
-            if (!(r.np[si] > 0 && r.base[si] + E->kvcap[si] <= E->kvP[si]))
-                top[si] = kv_pick(E, si, rid) + std::max((r.tc[si] + KVPG - 1) / KVPG, 1);
+            if (E->dual ? r.base[si] != dual_part_base(E, si, cur_slot(E))
+                        : !(r.np[si] > 0 && r.base[si] + E->kvcap[si] <= E->kvP[si]))
+                top[si] = (E->dual ? dual_part_base(E, si, cur_slot(E)) : kv_pick(E, si, rid)) +
+                          std::max((r.tc[si] + KVPG - 1) / KVPG, 1);
         if (!lz_ensure(E, top, r.tc[3])) return -4;
     }
     for (int si = 0; si < 4; si++) {
         const int np = (r.tc[si] + KVPG - 1) / KVPG;
-        if (r.np[si] > 0 && r.base[si] + E->kvcap[si] <= E->kvP[si]) {   // in place
+        // [dsv4-conc-p2] 双激活：目标槽的 run 必须落在自己的分区里；已在分区基点算 in place
+        const int pb = E->dual ? dual_part_base(E, si, cur_slot(E)) : -1;
+        if (E->dual ? (r.np[si] > 0 && r.base[si] == pb) : (r.np[si] > 0 && r.base[si] + E->kvcap[si] <= E->kvP[si])) {   // in place
             E->ab[si] = r.base[si];
             for (int p = r.base[si]; p < r.base[si] + r.np[si]; p++) E->kvown[si][p] = -1;
             E->ares[si] = r.np[si];
             inpl = true;
             continue;
         }
-        const int b = kv_pick(E, si, rid);
+        const int b = E->dual ? pb : kv_pick(E, si, rid);
         if (E->lz) {   // [dsv4-ctx-lazy] the destination pages mapped first
             int top[4] = {-1, -1, -1, -1};
             top[si] = b + std::max(np, 1);
@@ -12536,17 +12901,29 @@ static int kv_take(Engine* E, int rid) {
         }
         for (int p = b; p < b + std::max(np, 1); p++)   // others in the way move away or leave VRAM (own pages stay)
             if (E->kvown[si][p] > 0 && E->kvown[si][p] != rid) kv_move_out(E, E->kvown[si][p], si, b, b + std::max(np, 1));
-        if (r.np[si] > 0) {   // device move, every card; dst below src: forward chunks of at most the distance
-            const size_t d = (size_t)(r.base[si] - b) * KVPG;
+        if (r.np[si] > 0) {   // device move, every card
+            // [dsv4-conc-p2] 双激活时目标分区基点 b 可能高于或低于 r.base：按 memmove 规则选方向、块长 ≤ 两者距离
+            const ptrdiff_t gap = (ptrdiff_t)((size_t)b * KVPG) - (ptrdiff_t)((size_t)r.base[si] * KVPG);
+            const size_t g = std::max<size_t>(std::llabs(gap), 1);
             for (auto& c : E->cards) {
                 DevGuard dg(c.dev);
-                for (size_t i = 0; i < (size_t)r.tc[si]; i += d) {
-                    const size_t m = std::min(d, (size_t)r.tc[si] - i);
-                    DCK(cudaMemcpyAsync(c.src[si].pck + ((size_t)b * KVPG + i) * HD, c.src[si].pck + ((size_t)r.base[si] * KVPG + i) * HD,
-                                        m * HD * 2, cudaMemcpyDeviceToDevice, c.st));
+                auto mv = [&](size_t i, size_t m) {
+                    DCK(cudaMemcpyAsync(c.src[si].pck + ((size_t)b * KVPG + i) * HD,
+                                        c.src[si].pck + ((size_t)r.base[si] * KVPG + i) * HD, m * HD * 2,
+                                        cudaMemcpyDeviceToDevice, c.st));
                     DCK(cudaMemcpyAsync(c.src[si].pik + ((size_t)b * KVPG + i) * IDIM,
                                         c.src[si].pik + ((size_t)r.base[si] * KVPG + i) * IDIM, m * IDIM * 2,
                                         cudaMemcpyDeviceToDevice, c.st));
+                };
+                const size_t nrow = (size_t)r.tc[si];
+                if (gap <= 0) {   // dst 在 src 下方：从前向后
+                    for (size_t i = 0; i < nrow; i += g) mv(i, std::min(g, nrow - i));
+                } else {   // dst 在 src 上方：从后向前
+                    for (size_t i = nrow; i > 0;) {
+                        const size_t m = std::min(g, i);
+                        mv(i - m, m);
+                        i -= m;
+                    }
                 }
             }
             for (int p = r.base[si]; p < r.base[si] + r.np[si]; p++)
@@ -12626,6 +13003,11 @@ int seq_park_ex(Engine* E, std::vector<uint8_t>& out, bool keep_ring) {
             logf_("WARNING concurrency: slot %d ring owner %d replaced by parked id %d\n", s, E->ring_owner[s], rid);
         E->ring_owner[s] = rid;
     }
+    if (E->dual) {   // [dsv4-conc-p2] 该槽已无序列：影子作废、run 计数清零（页已归 rid，reset 的 kv_release 不动它们）
+        const int s = cur_slot(E);
+        E->slot_ready[s] = false;
+        for (int si = 0; si < 4; si++) E->ss[s].ares[si] = 0;
+    }
     reset(E);
     return rid;
 }
@@ -12665,6 +13047,7 @@ int set_slot_pair(Engine* E, int slot) {
     if (slot == 1 && !E->L[0].kvw1) return -1;
     if (E->pos > 0) return -2;
     if (E->ring_owner[slot] != -1) return -3;
+    if (E->dual) return slot_new(E, slot);   // [dsv4-conc-p2] 双激活：同步影子/缓冲/槽位，不直接改指针
     E->active_slot_pair = slot;
     logf_("concurrency: new sequence bound to window ring slot %d\n", slot);
     return 0;
@@ -12722,7 +13105,26 @@ static int seq_load_i(Engine* E, const std::vector<uint8_t>& in, int rid) {
         for (int si = 0; si < 4; si++)
             if (it->second.tc[si] != h.tc[si]) return -1;
     }
-    reset(E);   // quiesce, counters (the bookkeeping is overwritten below)
+    // [dsv4-conc-p2] 双激活：往**被动槽**装载时不能 reset（它会 kv_release 当前活跃槽的 run）。先把当前槽装进
+    // 影子，再切到目标槽、只释放/清空该槽自己的残留；装到当前活跃槽 = 单序列语义，仍走 reset。
+    const bool dual_load = E->dual && h.ring_slot != E->active_slot_pair;
+    if (dual_load) {
+        slot_state_store(E, E->active_slot_pair);
+        E->active_slot_pair = h.ring_slot;
+        slot_bufs_bind(E, h.ring_slot);
+        if (E->slot_ready[h.ring_slot]) {   // 该槽残留的 run（若有页）先释放；随后按 blob/rid 重新装
+            for (int si = 0; si < 4; si++) {
+                E->ab[si] = E->ss[h.ring_slot].ab[si];
+                E->ares[si] = E->ss[h.ring_slot].ares[si];
+            }
+            kv_release(E);
+        } else {
+            for (int si = 0; si < 4; si++) E->ab[si] = E->ares[si] = 0;
+        }
+        seq_clear_fields(E);
+    } else {
+        reset(E);   // quiesce, counters (the bookkeeping is overwritten below)
+    }
     if (rid > 0) {   // review rel7 M3 (a dead entry was refused above)
         const int kt = kv_take(E, rid);
         if (kt <= 0) return kt < 0 ? -4 : -1;   // [kb-dsv4-ctxgrow] -4: the parked rows stay for a later try
@@ -12782,6 +13184,7 @@ static int seq_load_i(Engine* E, const std::vector<uint8_t>& in, int rid) {
     // [dsv4-conc-p1] 恢复到序列自己的槽位（不跨槽搬环；keep_ring 的环本来就在槽上，这里只是指针选择）
     E->active_slot_pair = h.ring_slot == 1 ? 1 : 0;
     if (h.ring_live) E->ring_owner[h.ring_slot] = -1;   // 驻留环已归属这条活跃序列（不再属于 parked id）
+    if (E->dual) slot_state_store(E, E->active_slot_pair);   // [dsv4-conc-p2] 装载后的状态进影子，供换槽
     seq_moved(E);
     return E->pos;
 }

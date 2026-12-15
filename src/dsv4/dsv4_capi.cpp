@@ -837,6 +837,9 @@ void dsv4_set_nocache(void* p) { ((H*)p)->nocache = 1; }
 // [dsv4-conc-p1] 窗口环槽位（阶段 2 的 server 双激活入口）：新建序列前选 0/1；错误码见 dsv4.h 的 set_slot_pair
 int dsv4_set_slot_pair(void* p, int slot) { return set_slot_pair(((H*)p)->e, slot); }
 int dsv4_slot_pair(void* p) { return slot_pair(((H*)p)->e); }
+// [dsv4-conc-p2] 双激活（阶段 2）：开/关两序列驻留，以及换槽（换槽 = 标量 + 跨 pass 小状态缓冲的指针切换）
+int dsv4_set_dual(void* p, int on) { return dual_enable(((H*)p)->e, on != 0); }
+int dsv4_use_slot(void* p, int slot) { return slot_use(((H*)p)->e, slot); }
 // [dsv4-conc-p1] archive 的 park 模式：1 = 窗口环留在槽位上（零拷贝切换；只有两条序列能这样驻留，
 // 第 3 条要占槽时它的 blob 会失效并被拒绝恢复 = 丢缓存项，不会读错状态）
 void dsv4_set_keep_ring(void* p, int on) { ((H*)p)->keep_ring = on != 0; }

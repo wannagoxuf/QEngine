@@ -308,6 +308,13 @@ int seq_unpark(Engine* E, const std::vector<uint8_t>& in, int id);
 int set_slot_pair(Engine* E, int slot);
 int slot_pair(Engine* E);
 int seq_park_ex(Engine* E, std::vector<uint8_t>& out, bool keep_ring);
+// [dsv4-conc-p2] dual-active (stage 2, P2-A): two sequences resident, one window-ring slot and one scalar state
+// shadow each; the compressed K/V pool is split in halves (per slot). dual_enable allocates the slot-1 per-sequence
+// buffers (0 = on, -4 = a single-sequence step graph is on, -5 = slot 1 still holds a live sequence). slot_use switches
+// the engine between the slots when both are loaded (0 = on; -2 = not dual / the slot has no sequence). Default off:
+// with dual == false nothing of this path runs (single-sequence behavior unchanged).
+int dual_enable(Engine* E, bool on);
+int slot_use(Engine* E, int slot);
 void seq_res_free(Engine* E, int id);
 size_t seq_res_host(Engine* E, int id);   // host bytes of a parked id (0 while in VRAM)
 bool seq_res_alive(Engine* E, int id);    // false: dropped (or unknown)
