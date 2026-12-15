@@ -1010,6 +1010,13 @@ WS = re.compile(r"\s+")
 # generated ids of recent assistant turns (Generator.remember_turn): 8M tokens = 32 MB
 GEN_TURNS_TOKENS = int(os.environ.get("QE_GEN_TURNS_TOKENS", 8_000_000))
 
+# [dsv4-serial] (2026-12-15 master's call: 5 concurrent requests, each with a few t/s, an aggregate of ~40 tok/s
+# was even lower than a single stream's 110 — under time-sliced time-sharing, the O(N) attn of large contexts
+# conversely drags down the total throughput) QE_MAX_ACTIVE=1: one request runs fully (prefill+decode to the end)
+# before the next one is admitted, with queued requests waiting in the queue. 0 (default): the original concurrent
+# scheduling.
+MAX_ACTIVE = max(0, int(os.environ.get("QE_MAX_ACTIVE", "0") or 0))
+
 
 _TC_BLOCK = re.compile(r"(<tool_call>)(.*?)(</tool_call>)", re.S)
 _TC_XML = re.compile(r"\s*<function=([^>\n]+)>(.*)</function>\s*", re.S)
@@ -2717,7 +2724,15 @@ class Generator:
                     # admit the next request (shortest remaining prefill first, aged) while a
                     # sequence slot is free and the pool has room for it
                     admit = None
-                    i = None if resume_due else adm.admit_next(time.time(), prefills)
+                    # [dsv4-serial] QE_MAX_ACTIVE gate: while a request is being served (prefill/decode), the
+                    # queued ones stay in the queue; once the active one is fully done, the next is admitted
+                    # in queue order (master's call 2026-12-15: serial beats time-slicing under heavy
+                    # large-context concurrency — see the note at the MAX_ACTIVE definition).
+                    i = None
+                    if not resume_due and not (MAX_ACTIVE and (active or prefills)):
+                        i = adm.admit_next(time.time(), prefills)
+                    elif MAX_ACTIVE and self.queue:
+                        adm.note(f"[sched] QE_MAX_ACTIVE={MAX_ACTIVE}: {len(self.queue)} request(s) queued behind the active one")
                     if i is not None:
                         admit = self.queue.pop(i)
                         long_ = max(prefills, key=lambda j: len(j.ids) - max(0, e.prefill_pos(j.slot))) if prefills else None
