@@ -11343,13 +11343,15 @@ static void forward(Engine* E, int s, int n) {
             kv_out(E, l, s, pa);
         }
         E->xseq++;   // [dsv4-nc2] B 段独立 tag 域（A 段已用当前 xseq）
-        DCK(cudaSetDevice(c0.dev));
+        tl_row0 = pa;   // [dsv4-nc2] B 段的 Engram batch 内行偏移（eg DBG 实证：chunk0 n=10240 拆 A/B 各 5120，
+        DCK(cudaSetDevice(c0.dev));   //  对账 eg_batch_s(0) + tl_row0(5120) == s(5120)）
         for (int l = c0.l0; l < c0.l1; l++) {
             kv_in(E, l, s + pa, pb);
             layer_fwd(E, l, s + pa, pb, const_cast<int*>(&selkB));
             kv_out(E, l, s + pa, pb);
         }
         hand_off_pp(E, c1, c0, pb, pa, c0.ev2, c1.ev2);
+        tl_row0 = 0;   // [dsv4-nc2] B 段结束恢复（下一 chunk 的 A 段从 batch 头起）
         DCK(cudaSetDevice(c1.dev));
         for (int l = c1.l0; l < c1.l1; l++) {
             kv_in(E, l, s + pa, pb);
