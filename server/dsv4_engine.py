@@ -847,6 +847,37 @@ class Dsv4Engine(SteeringMixin):
         self.turn = slot
         return self._pass(slot)
 
+    # ------------------------------------------------------------------ [dsv4-conc-p2] 双激活（阶段 2，P2-A）
+    # 引擎级两个槽：CLib 是 ctypes 原始层（契约：dsv4_dual_prefill/step 的 token 走**返回值**、reuse 走指针，
+    # CLib 已包装成 (token, reuse) / (tokens, code)）；这里给调度器再包一层，负码原样返回（-2 = CtxNoRoom →
+    # 回退时间切片，绝不 500）。
+    def dual_begin(self):
+        return self.c.dual_begin() if self.c.has_dual else -100
+
+    def dual_prefill(self, slot, ids, cache=True):
+        """-> (first_token, reused)；负码原样（-2 槽占用 / -7 采样 / -11..-18 引擎拒绝）"""
+        if not self.c.has_dual:
+            return -100, 0
+        return self.c.dual_prefill(slot, ids, cache)
+
+    def dual_step(self, slot, cap=32):
+        """-> (tokens, code)；code > 0 = 本 pass 的 token 数，-2 = 本请求 ctx 放不下（回退/失败）"""
+        if not self.c.has_dual:
+            return [], -100
+        return self.c.dual_step(slot, cap)
+
+    def dual_drop(self, slot):
+        return self.c.dual_drop(slot) if self.c.has_dual else -100
+
+    def dual_pos(self, slot):
+        return self.c.dual_pos(slot) if self.c.has_dual else -1
+
+    def dual_used(self, slot):
+        return self.c.dual_used(slot) if self.c.has_dual else False
+
+    def dual_end(self):
+        return self.c.dual_end() if self.c.has_dual else -100
+
     def step_batch(self, slots):
         """[dsv4-rel6-sched] one decode pass of the slot whose turn it is; --slice-passes passes, then the next one"""
         live = [x for x in slots if x in self.seqs and self.seqs[x].first is not None]
