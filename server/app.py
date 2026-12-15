@@ -4609,7 +4609,10 @@ def anthropic_to_messages(body):
     for m in body.get("messages", []):
         role, content = m["role"], m.get("content")
         if isinstance(content, str):
-            msgs.append({"role": role, "content": content})
+            msg = {"role": role, "content": content}
+            if role == "assistant" and m.get("reasoning_content"):
+                msg["reasoning_content"] = m["reasoning_content"]   # [dsv4-nc2] preserve thinking：思考随历史回传，供模板渲染（主人令 2026-12-15）
+            msgs.append(msg)
             continue
         if role == "system":  # mid-conversation system messages (same rendering in any form)
             msgs.append({"role": "system", "content": text_of(content)})
