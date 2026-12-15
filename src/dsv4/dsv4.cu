@@ -174,6 +174,11 @@ struct Layer {
     int kvs_p0 = 0;                           //   position of scratch row 0 during a prefill call (s - WIN)
     bool kvs_on = false;                      //   a prefill call holds the scratch (kv_in .. kv_out)
     bf16* kvsnap = nullptr;                   // [dsv4-rel2-p1] the ring at the prompt-end snapshot (ring mode)
+    // [dsv4-conc-p1] 窗口环双份：slot 1（第二活跃序列）自己的环与快照环；slot 0 就是上面的 kvw / kvsnap。
+    // 两序列并存时 decode 切换只换指针（slot_kvw 访问器），不搬 10 MB 环；DSV4_NOKVRING 下不分配（留 nullptr，
+    // 访问器回退 slot 0 —— 绝对行模式只有一份，双序列需环模式）。
+    bf16* kvw1 = nullptr;
+    bf16* kvsnap1 = nullptr;
     int* d_slot = nullptr;                    // [NE] global slot (card * GS + index) or -1, on the owner (routing: CAR, prediction)
     int* d_ls[NCMAX] = {};                        // R9: [NE] slot index on card k or -1, on card k (the GEMV kernels read it)
     int* d_dls[NCMAX] = {};                       // R16 pool split: [NE] pool slot index on card k or -1, on card k
@@ -213,6 +218,7 @@ struct Layer {
         F8 wq_b, wo_a, wo_b;
         float* sink = nullptr;
         bf16* ring = nullptr;   // other cards: window KV ring [ARING][512] (position p at row p % ARING)
+        bf16* ring1 = nullptr;  // [dsv4-conc-p1] slot 1 的窗口环（第二活跃序列；ring_sync/attn_split 按槽位取）
     } ash[NCMAX];   // [dsv4-nc4] 每卡一份 attention 分片（原写死 3 → 4 卡越界写）
 };
 constexpr int ARING = 256;                    // >= WIN + MAXR
@@ -1738,7 +1744,7 @@ static void dfree(void* p, size_t b) {   // R23 (review r22 L8): a dmalloc'd buf
 static const bool g_kring = getenv("DSV4_NOKVRING") == nullptr;
 static double kv_bytes(const Options& o, bool main) {
     if (!g_kring) return (double)o.maxctx * HD * 2;
-    return (double)(2 * 256 + (main ? o.chunk + 128 : 0)) * HD * 2;   // ring + snapshot ring (+ scratch)
+    return (double)(4 * 256 + (main ? o.chunk + 128 : 0)) * HD * 2;   // [dsv4-conc-p1] 两个槽位的 ring + 快照环（+ scratch）
 }
 static void kv_alloc(Engine* E, Layer& W, bool main);
 // [dsv4-rel2-p1b] the indexer's score workspace tiled over the keys: S holds 64 query rows x 32 heads x IDX_TK keys
@@ -3909,6 +3915,7 @@ Engine* create(const Options& opt) {
                 else {
                     A.sink = up_f32(st.get(a + "attn_sink"));
                     A.ring = (bf16*)dmalloc((size_t)ARING * HD * 2);
+                    A.ring1 = (bf16*)dmalloc((size_t)ARING * HD * 2);   // [dsv4-conc-p1] slot 1 的对端环
                 }
             }
             DCHECK(g0 == OG && n0 == D, "attention shares");
@@ -7217,7 +7224,7 @@ static void attn_split(Engine* E, Card& c, const Layer& W, int l, int s, int n, 
 static void kv_alloc(Engine* E, Layer& W, bool main) {
     if (!g_kring) {
         W.kvw = (bf16*)dmalloc((size_t)E->o.maxctx * HD * 2);
-        W.kmask = -1;
+        W.kmask = -1;   // [dsv4-conc-p1] 非环模式只有 slot 0（kvw1 保持 nullptr，双序列只在环模式成立）
         return;
     }
     static_assert((ARING & (ARING - 1)) == 0 && ARING >= WIN + MAXR, "ARING");
@@ -7225,6 +7232,11 @@ static void kv_alloc(Engine* E, Layer& W, bool main) {
     W.kvsnap = (bf16*)dmalloc((size_t)ARING * HD * 2);
     DCK(cudaMemset(W.kvw, 0, (size_t)ARING * HD * 2));
     DCK(cudaMemset(W.kvsnap, 0, (size_t)ARING * HD * 2));
+    // [dsv4-conc-p1] slot 1 的环 + 快照环：两个序列各持一份窗口状态（~0.5 MB/层/序列，40 层 + DSpark 3 层）
+    W.kvw1 = (bf16*)dmalloc((size_t)ARING * HD * 2);
+    W.kvsnap1 = (bf16*)dmalloc((size_t)ARING * HD * 2);
+    DCK(cudaMemset(W.kvw1, 0, (size_t)ARING * HD * 2));
+    DCK(cudaMemset(W.kvsnap1, 0, (size_t)ARING * HD * 2));
     W.kmask = ARING - 1;
     if (main) W.kvs = (bf16*)dmalloc((size_t)(E->o.chunk + WIN) * HD * 2);
 }
