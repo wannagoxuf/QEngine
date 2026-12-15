@@ -6958,7 +6958,8 @@ static void engram(Engine* E, Card& c, const Layer& W, int l, int s, int n) {
             logf_("eg DBG: batch_s=%d batch_n=%d tl_row0=%d s=%d n=%d l=%d tid=%ld\n",
                   E->eg_batch_s, E->eg_batch_n, tl_row0, s, n, l, (long)gettid());
         DCHECK(E->eg_batch_s + tl_row0 == s && tl_row0 + n <= E->eg_batch_n,
-               "engram batch mismatch: batch_s=%d batch_n=%d tl_row0=%d s=%d n=%d l=%d");   // (R19) [dsv4-nc2 调试]
+               "engram batch mismatch: batch_s=%d batch_n=%d tl_row0=%d s=%d n=%d l=%d",
+               E->eg_batch_s, E->eg_batch_n, tl_row0, s, n, l);   // (R19) [dsv4-nc2 调试]
         auto tw = clk::now();
         if (g_egwait_all) E->egr.wait();
         else E->egr.wait(li);   // [dsv4-pf-egwait]: this layer's rows only (the batch's rows of the other layer may still be in flight)
