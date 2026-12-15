@@ -1142,8 +1142,12 @@ class Dsv4Template:
     def render(self, messages, tools=None, **kw):
         import jinja2
         thinking = kw.get("enable_thinking", True) is not False
+        drop = kw.get("drop_thinking")
+        if drop is None:
+            drop = False   # [2026-12-15 主人令] preserve thinking 默认打开（encode 形参默认 True=丢弃历史思考）
         try:
-            return self.C.encode(messages or [], tools or None, thinking=thinking, effort=self.effort(kw.get("reasoning_effort")))
+            return self.C.encode(messages or [], tools or None, thinking=thinking,
+                                 effort=self.effort(kw.get("reasoning_effort")), drop_thinking=drop)
         except ValueError as ex:   # an unknown effort / role: HTTP 400 through prompt()'s template error path
             raise jinja2.TemplateError(str(ex)) from ex
 
