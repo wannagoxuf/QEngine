@@ -6954,6 +6954,9 @@ static void engram(Engine* E, Card& c, const Layer& W, int l, int s, int n) {
         return;
     }
     if (E->eg_nvme) {   // lossless rows fetched from NVMe (prefetched at the start of the forward)
+        if (!(E->eg_batch_s + tl_row0 == s && tl_row0 + n <= E->eg_batch_n))
+            logf_("eg DBG: batch_s=%d batch_n=%d tl_row0=%d s=%d n=%d l=%d\n",
+                  E->eg_batch_s, E->eg_batch_n, tl_row0, s, n, l);
         DCHECK(E->eg_batch_s + tl_row0 == s && tl_row0 + n <= E->eg_batch_n,
                "engram batch mismatch");   // (R19: a pipelined pass's micro-batches are row ranges of the batch)
         auto tw = clk::now();
