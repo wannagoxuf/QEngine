@@ -56,6 +56,7 @@ struct H {
     long n_pfx_made = 0, n_pfx_used = 0;
     long n_saved = 0, n_loaded = 0, n_dropped = 0, n_skipped = 0;
     int nocache = 0;
+    int keep_ring = 0;   // [dsv4-conc-p1] archive 的 park 是否把窗口环留在其槽位上（默认 0 = 环随 blob 走，旧行为逐位不变）
     long steps = 0;            // the next start reuses nothing (one shot; cache_prompt false)
     // [dsv4-steer] activation steering (src/steer.h; QE_STEER / QE_STEER_DIR / QE_STEER_DEFAULT read at dsv4_create):
     // the loaded vectors, the server default, their info JSON; sel = the next start's selection (qe_set_steering_ex),
@@ -189,7 +190,7 @@ void arch_save_active(H* h, int skip_rid = 0) {
     if (h->arch_cap_gib <= 0 || h->toks.empty()) return;
     std::vector<int> seq = h->toks;
     arch_pressure(h);
-    const size_t need = seq_bytes(h->e, true);   // [dsv4-rel4-p2] parked: the compressed K/V stays in the VRAM pool
+    const size_t need = seq_bytes(h->e, true, h->keep_ring != 0);   // [dsv4-rel4-p2] parked: the compressed K/V stays in the VRAM pool
     const double av = meminfo_gib("MemAvailable");
     // review rel4 M4: skip_rid = the entry being restored (left the archive; its host copy goes with the unpark)
     auto held_now = [&] {
@@ -224,7 +225,8 @@ void arch_save_active(H* h, int skip_rid = 0) {
     bool snap_pre = false;
     try {   // review rel1 L: an allocation failure skips the save (degrade), never escapes the C API
         snap_pre = snap_pos(h->e) == (int)h->snap.size();   // (before the park resets the engine)
-        if ((e.rid = seq_park(h->e, e.blob)) == 0) return;   // (the engine holds no sequence after a park)
+        // [dsv4-conc-p1] keep_ring: 窗环留槽（blob 无环字节），unpark 回同一槽只换指针；默认走旧路径
+        if ((e.rid = (h->keep_ring ? seq_park_ex(h->e, e.blob, true) : seq_park(h->e, e.blob))) == 0) return;   // (the engine holds no sequence after a park)
     } catch (const std::bad_alloc&) {
         h->n_skipped++;
         fprintf(stderr, "[dsv4] archive: no host memory for a conversation of %zu tokens: not kept\n", seq.size());
@@ -832,6 +834,12 @@ int dsv4_ctx_idle(void* p) {
 }
 // the next dsv4_start reuses nothing (a fresh prefill; the held conversation goes to the archive first)
 void dsv4_set_nocache(void* p) { ((H*)p)->nocache = 1; }
+// [dsv4-conc-p1] 窗口环槽位（阶段 2 的 server 双激活入口）：新建序列前选 0/1；错误码见 dsv4.h 的 set_slot_pair
+int dsv4_set_slot_pair(void* p, int slot) { return set_slot_pair(((H*)p)->e, slot); }
+int dsv4_slot_pair(void* p) { return slot_pair(((H*)p)->e); }
+// [dsv4-conc-p1] archive 的 park 模式：1 = 窗口环留在槽位上（零拷贝切换；只有两条序列能这样驻留，
+// 第 3 条要占槽时它的 blob 会失效并被拒绝恢复 = 丢缓存项，不会读错状态）
+void dsv4_set_keep_ring(void* p, int on) { ((H*)p)->keep_ring = on != 0; }
 void dsv4_reset(void* p) {
     H* h = (H*)p;
     h->wait();
