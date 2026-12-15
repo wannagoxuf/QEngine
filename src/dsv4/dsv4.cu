@@ -7256,8 +7256,8 @@ static void kv_alloc(Engine* E, Layer& W, bool main) {
 }
 // the base a prefill call (n > MAXR) addresses window rows by absolute position: the scratch shifted by its first
 // position (ring mode, between kv_in and kv_out), else the [maxctx] rows
-static inline bf16* kv_pf(const Layer& W) {
-    if (!W.kvs) return W.kvw;
+static inline bf16* kv_pf(Engine* E, const Layer& W) {
+    if (!W.kvs) return slot_kvw(W, cur_slot(E));   // [dsv4-conc-p1] 非主层无 scratch：按槽位取环
     DCHECK(W.kvs_on, "window K/V scratch used outside a prefill call (layer %d)", W.lid);
     return W.kvs - (ptrdiff_t)W.kvs_p0 * HD;
 }
@@ -7279,12 +7279,12 @@ static void kv_in(Engine* E, int l, int s, int n) {
     DCHECK(n <= E->o.chunk && !W.kvs_on, "kv_in: layer %d rows %d (chunk %d)", l, n, E->o.chunk);
     W.kvs_p0 = s - WIN;
     W.kvs_on = true;
-    if (s > 0) kv_ring_copy(E->cards[W.card].st, W.kvw, kv_pf(W), std::max(0, s - WIN), s, false);
+    if (s > 0) kv_ring_copy(E->cards[W.card].st, slot_kvw(W, cur_slot(E)), kv_pf(E, W), std::max(0, s - WIN), s, false);
 }
 static void kv_out(Engine* E, int l, int s, int n) {
     Layer& W = E->L[l];
     if (!W.kvs) return;
-    kv_ring_copy(E->cards[W.card].st, W.kvw, kv_pf(W), std::max(std::max(0, s - WIN), s + n - ARING), s + n, true);
+    kv_ring_copy(E->cards[W.card].st, slot_kvw(W, cur_slot(E)), kv_pf(E, W), std::max(std::max(0, s - WIN), s + n - ARING), s + n, true);
     W.kvs_on = false;
 }
 // R8: after a prefill chunk that ran unsplit, the other cards' window rings get the last ARING window rows
@@ -7299,7 +7299,8 @@ static void ring_sync(Engine* E) {
             if (j == W.card) continue;
             for (int a = p0; a < p1;) {
                 int r = a % ARING, m = std::min(p1 - a, ARING - r);
-                DCK(cudaMemcpyPeerAsync(W.ash[j].ring + (size_t)r * HD, E->cards[j].dev, W.kvw + (size_t)(a & W.kmask) * HD, c.dev,
+                DCK(cudaMemcpyPeerAsync(slot_ring(W.ash[j], cur_slot(E)) + (size_t)r * HD, E->cards[j].dev,
+                                        slot_kvw(W, cur_slot(E)) + (size_t)(a & W.kmask) * HD, c.dev,
                                         (size_t)m * HD * 2, c.st));
                 a += m;
             }
@@ -7569,7 +7570,7 @@ static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n
                 const int m = std::min(SQ, n - b0);
                 DCK(cudaMemcpyPeerAsync((bf16*)k.qr + (size_t)b0 * QLR, k.dev, xqo + (size_t)b0 * QLR, c.dev, (size_t)m * QLR * 2, k.ass));
                 const int lo = b ? s + b0 : p0, hi = s + b0 + m;   // window positions [lo, hi)
-                DCK(cudaMemcpyPeerAsync((bf16*)k.qr + kwo + (size_t)(lo - p0) * HD, k.dev, kv_pf(W) + (size_t)lo * HD, c.dev,
+                DCK(cudaMemcpyPeerAsync((bf16*)k.qr + kwo + (size_t)(lo - p0) * HD, k.dev, kv_pf(E, W) + (size_t)lo * HD, c.dev,
                                         (size_t)(hi - lo) * HD * 2, k.ass));
                 if (sl)
                     DCK(cudaMemcpyPeerAsync(k.sel + (size_t)b0 * ITOPK, k.dev, c.sel + (size_t)b0 * ITOPK, c.dev,
@@ -7581,7 +7582,7 @@ static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n
         }
         DCK(cudaStreamWaitEvent(k.st, c.ev_as[0], 0));
         DCK(cudaMemcpyPeerAsync(k.qr, k.dev, xqo, c.dev, (size_t)n * QLR * 2, k.st));
-        DCK(cudaMemcpyPeerAsync((bf16*)k.qr + kwo, k.dev, kv_pf(W) + (size_t)p0 * HD, c.dev, (size_t)(s + n - p0) * HD * 2, k.st));
+        DCK(cudaMemcpyPeerAsync((bf16*)k.qr + kwo, k.dev, kv_pf(E, W) + (size_t)p0 * HD, c.dev, (size_t)(s + n - p0) * HD * 2, k.st));
         if (nsel && k.sel_tag != tag) {
             DCK(cudaMemcpyPeerAsync(k.sel, k.dev, c.sel, c.dev, (size_t)n * ITOPK * 4, k.st));
             k.sel_tag = tag;
@@ -7599,7 +7600,7 @@ static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n
         const int h0 = A.g0 * AT_HG, nh = A.ng * AT_HG;
         const bool own = j == oi;
         const bf16* xq = own ? xqo : (const bf16*)k.qr;
-        const bf16* kvp = own ? kv_pf(W) : (const bf16*)k.qr + kwo - (size_t)p0 * HD;
+        const bf16* kvp = own ? kv_pf(E, W) : (const bf16*)k.qr + kwo - (size_t)p0 * HD;
         const int* selp = own ? c.sel : k.sel;
         float* q = (float*)k.phase;
         float* o = q + (size_t)SQ * NH * HD;
@@ -7803,7 +7804,7 @@ static void attention(Engine* E, Card& c, const Layer& W, int l, int s, int n, i
     // [dsv4-rel2-p1] window rows: a prefill call addresses the scratch by absolute position, a pass (<= MAXR rows) the
     // ring (row p & kmask)
     DCHECK(!W.dspark || n <= MAXR, "drafter stage with %d rows", n);
-    bf16* const kvb = n > MAXR ? kv_pf(W) : slot_kvw(W, cur_slot(E));   // [dsv4-conc-p1] 按当前槽位取环
+    bf16* const kvb = n > MAXR ? kv_pf(E, W) : slot_kvw(W, cur_slot(E));   // [dsv4-conc-p1] 按当前槽位取环
     const int kvm = n > MAXR ? -1 : W.kmask;
     // q low rank; decode (R8): x quantized once for wq_a and wkv (both quantized it in every GEMV block: 25 + 21 us
     // per layer for 9 MB of weights)
@@ -10695,7 +10696,7 @@ static void layer_kv(Engine* E, int l, int s, int n) {
     linq(c, W.wkv, c.x, D, n, kv, HD, 0, nullptr);
     rms(st, kv, HD, W.kv_norm, kv, HD, n, HD);
     rope(st, kv, HD, n, 1, HD, c.cosv[kind], c.sinv[kind], s, 1, 0);
-    q_fp8(st, kv, HD, n, HD, nullptr, 0, kv_pf(W) + (size_t)s * HD, HD);
+    q_fp8(st, kv, HD, n, HD, nullptr, 0, kv_pf(E, W) + (size_t)s * HD, HD);
     if (W.ratio && is_kv_src(l)) compressor(E, c, W, l, s, n);
 }
 static void forward(Engine* E, int s, int n) {
@@ -10941,7 +10942,7 @@ static void forward(Engine* E, int s, int n) {
                 // hold stale ring rows too: zeroed as well
                 const bool xprev = E->xcone_prev && l > CAND_SRC;
                 const int wlo = std::max(xprev ? std::max(0, s - (WIN - 1)) : s, s + a - (WIN - 1));
-                if ((a > 0 || xprev) && wlo < s + a) DCK(cudaMemsetAsync(kv_pf(E->L[l]) + (size_t)wlo * HD, 0, (size_t)(s + a - wlo) * HD * 2, c.st));
+                if ((a > 0 || xprev) && wlo < s + a) DCK(cudaMemsetAsync(kv_pf(E, E->L[l]) + (size_t)wlo * HD, 0, (size_t)(s + a - wlo) * HD * 2, c.st));
                 if (!E_conekv_off && l >= CAND_SRC) {   // [dsv4-pf16-conekv] output rows needed: the next layer's cone (>= WIN;
                     // at layer 39 only the head row: see [dsv4-pf17-cone39] below)
                     const int m = n - a;
@@ -11945,7 +11946,7 @@ static void draft_window(Engine* E) {
             linq(c, W.wkv, c.d_mx, D, m, kv, HD);
             rms(st, kv, HD, W.kv_norm, kv, HD, m, HD);
             rope(st, kv, HD, m, 1, HD, c.cosv[0], c.sinv[0], p, 1, 0);
-            q_fp8(st, kv, HD, m, HD, nullptr, 0, W.kvw, HD, p, W.kmask);
+            q_fp8(st, kv, HD, m, HD, nullptr, 0, slot_kvw(W, cur_slot(E)), HD, p, W.kmask);   // [dsv4-conc-p1] 按槽位写环
         }
     }
     E->mh_n = 0;
@@ -12231,11 +12232,13 @@ void snap_mark(Engine* E, int P) {
     for (int& g : E->snap_got) g = 0;
 }
 // [dsv4-rel2-p1] every window ring (main layers on their owners, drafter stages) to its snapshot ring or back
+// [dsv4-conc-p1] 按当前激活槽位取 ring / kvsnap：两个序列的快照环互不覆盖
 static void kv_snap(Engine* E, bool save) {
     auto cp = [&](Layer& W) {
         Card& c = E->cards[W.card];
         DevGuard dg(c.dev);
-        DCK(cudaMemcpyAsync(save ? W.kvsnap : W.kvw, save ? W.kvw : W.kvsnap, (size_t)ARING * HD * 2,
+        bf16* r = slot_kvw(W, cur_slot(E)), * s = slot_kvsnap(W, cur_slot(E));
+        DCK(cudaMemcpyAsync(save ? s : r, save ? r : s, (size_t)ARING * HD * 2,
                             cudaMemcpyDeviceToDevice, c.st));
     };
     for (int l = 0; l < NL; l++) cp(E->L[l]);
