@@ -2884,75 +2884,18 @@ static void hand_off(Engine* E, Card& c, Card& p, int n) {
 // [dsv4-nc2] prefill PP：偏移版 hand_off（源/目标行偏移 r0，micro-batch A/B 各用独立 event 对）。
 // 仅 P2P 直拷路径（NC=2 hostx=false）；行区间 [r0, r0+n) 与另一 micro-batch 的区间互不重叠。
 static void hand_off_pp(Engine* E, Card& c, Card& p, int n, int r0, cudaEvent_t evP, cudaEvent_t evC) {
+    // [dsv4-nc2 修复 12-16] 偏移 o* 是字节数：h/pre 是 float*、sel 是 int*，指针算术必须先转 char*
+    //（原 c.h + o0 把偏移放大 4 倍：B 段 r0=pa 时 h 偏 1.56 GiB、缓冲仅 800 MiB → 越界踩相邻缓冲）；
+    // cand 是 uint8_t*，本就是字节语义。
     const size_t ldc = E->o.maxctx / CAND_BS + 1;
     const size_t b0 = (size_t)n * HC * D * 4, b1 = (size_t)n * HC * 4, b2 = (size_t)n * ITOPK * 4, b3 = (size_t)n * ldc;
     const size_t o0 = (size_t)r0 * HC * D * 4, o1 = (size_t)r0 * HC * 4, o2 = (size_t)r0 * ITOPK * 4, o3 = (size_t)r0 * ldc;
     DCK(cudaEventRecord(evP, p.st));
     DCK(cudaStreamWaitEvent(c.st, evP, 0));
-    cudaError_t e0__ = cudaMemcpyAsync(c.h + o0, p.h + o0, b0, cudaMemcpyDeviceToDevice, c.st);
-    fprintf(stderr, "[hop] h: %s\n", cudaGetErrorString(e0__));
-    {   // [dsv4-nc2 调试] B 段 pre 的指针属性对拍
-        cudaPointerAttributes paC{}, paP{};
-        cudaPointerGetAttributes(&paC, c.pre + o1);
-        cudaPointerGetAttributes(&paP, p.pre + o1);
-        fprintf(stderr, "[pre-attr] dst type=%d dev=%d | src type=%d dev=%d | 当前设备=%d\n",
-                paC.type, paC.device, paP.type, paP.device, (int)c.dev);
-        cudaGetLastError();
-    }
-    {   // [dsv4-nc2 调试] dst/src 分侧矩阵：各测 0/81920 两发 1KB（card1<->card0 P2P）
-        float* dp0 = c.pre; float* dp1 = c.pre + 20480;
-        float* sp0 = p.pre; float* sp1 = p.pre + 20480;
-        {   // [dsv4-nc2] 组合矩阵：stream × 大小 × 双侧偏移（完整复刻正式调用的变量空间）
-            cudaStream_t streams[3] = {0, E->cards[1].st, E->cards[0].st};
-            const char* snm[3] = {"默认流", "card1.st", "card0.st"};
-            size_t sizes[2] = {81920, 1024};
-            int dr0[2] = {81920, 0};
-            int sr0[2] = {81920, 0};
-            int combo = 0;
-            for (int si = 0; si < 3; si++)
-                for (int sz = 0; sz < 2; sz++)
-                    for (int off = 0; off < 2; off++) {
-                        const void* d = (const char*)c.pre + dr0[off];
-                        const void* s = (const char*)p.pre + sr0[off];
-                        cudaError_t e__ = cudaMemcpyAsync((void*)d, s, sizes[sz],
-                                                          cudaMemcpyDeviceToDevice, streams[si]);
-                        cudaError_t e2__ = cudaDeviceSynchronize();
-                        fprintf(stderr, "[combo %d stream=%s size=%zu 双偏移=%d] copy=%s sync=%s\n",
-                                combo++, snm[si], sizes[sz], off,
-                                cudaGetErrorString(e__), cudaGetErrorString(e2__));
-                    }
-            cudaGetLastError();
-        }
-        {   // [dsv4-nc2 调试] stream 归属检验：c1.st + dst+81920 的 D2D
-            cudaError_t e__ = cudaMemcpyAsync((void*)dp1, (const void*)sp0, 81920, cudaMemcpyDeviceToDevice);
-            cudaError_t e2__ = cudaDeviceSynchronize();
-            fprintf(stderr, "[matrix c1.st+81920] copy=%s sync=%s\n",
-                    cudaGetErrorString(e__), cudaGetErrorString(e2__));
-            cudaGetLastError();
-        }
-        cudaGetLastError();
-    }
-    {   // [dsv4-nc2] pre 分段拷贝（5 段 × 16KB，偏移二分定位；A 段 r0=0 已验证直通）
-        const int SEGS = 5;
-        const size_t seg = b1 / SEGS;
-        for (int si = 0; si < SEGS; si++) {
-            const size_t soff = o1 + si * seg;
-            const size_t sbytes = si == SEGS - 1 ? b1 - si * seg : seg;
-            cudaError_t es__ = cudaMemcpyAsync((char*)(c.pre) + soff, (const char*)(p.pre) + soff, sbytes,
-                                               cudaMemcpyDeviceToDevice, c.st);
-            cudaError_t esy__ = cudaStreamSynchronize(c.st);
-            fprintf(stderr, "[hopP seg %d/%d] off=%zu bytes=%zu copy=%s sync=%s\n",
-                    si + 1, SEGS, soff, sbytes, cudaGetErrorString(es__), cudaGetErrorString(esy__));
-        }
-    }
-    fprintf(stderr, "[hop] pre done | o1=%zu b1=%zu | HC=%d\n", o1, b1, HC);
-    cudaError_t e2__ = cudaMemcpyAsync(c.sel + o2, p.sel + o2, b2, cudaMemcpyDeviceToDevice, c.st);
-    fprintf(stderr, "[hop] sel: %s\n", cudaGetErrorString(e2__));
-    fprintf(stderr, "[hop] cand: c.cand=%p c.dev=%d | p.cand=%p p.dev=%d | o3=%zu b3=%zu ldc=%zu\n",
-            (void*)c.cand, c.dev, (void*)p.cand, p.dev, o3, b3, ldc);
-    cudaError_t ce__ = cudaMemcpyAsync(c.cand + o3, p.cand + o3, b3, cudaMemcpyDeviceToDevice, c.st);
-    fprintf(stderr, "[hop] cand: %s (b3=%zu o3=%zu)\n", cudaGetErrorString(ce__), b3, o3);
-    DCK(ce__);
+    DCK(cudaMemcpyAsync((char*)c.h + o0, (const char*)p.h + o0, b0, cudaMemcpyDeviceToDevice, c.st));
+    DCK(cudaMemcpyAsync((char*)c.pre + o1, (const char*)p.pre + o1, b1, cudaMemcpyDeviceToDevice, c.st));
+    DCK(cudaMemcpyAsync((char*)c.sel + o2, (const char*)p.sel + o2, b2, cudaMemcpyDeviceToDevice, c.st));
+    DCK(cudaMemcpyAsync(c.cand + o3, p.cand + o3, b3, cudaMemcpyDeviceToDevice, c.st));
     DCK(cudaEventRecord(evC, c.st));
 }
 
