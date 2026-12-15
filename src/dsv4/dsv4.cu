@@ -392,6 +392,7 @@ struct Card {
     std::vector<cudaEvent_t> ev_hr;   // [dsv4-pf15-hsred] chunks of the helpers' combined sum done (its exchange stream)
     cudaEvent_t ev_cxq = nullptr, ev_cy = nullptr, ev_q = nullptr;   // [dsv4-pf2-cpu]: xq D2H done / the CPU rows' adds done (owner)
     cudaEvent_t ev = nullptr, ev_route = nullptr;
+    cudaEvent_t ev2 = nullptr, ev2b = nullptr;   // [dsv4-nc2] prefill PP：micro-batch A/B 的跨卡 event 对
     cudaEvent_t ev_brw = nullptr;                // R19: the borrowed slots' copy-back done (table updates wait on the GPU)
     cudaEvent_t ev_dyn = nullptr;                // R9: admissions' "after the victim's reads" (own event: the enqueue thread
                                                  // records ev at the hand-offs concurrently)
@@ -2879,6 +2880,22 @@ static void hand_off(Engine* E, Card& c, Card& p, int n) {
     DCK(cudaMemcpyAsync(c.sel, q + o2, b2, cudaMemcpyHostToDevice, c.st));
     DCK(cudaMemcpyAsync(c.cand, q + o3, b3, cudaMemcpyHostToDevice, c.st));
 }
+
+// [dsv4-nc2] prefill PP：偏移版 hand_off（源/目标行偏移 r0，micro-batch A/B 各用独立 event 对）。
+// 仅 P2P 直拷路径（NC=2 hostx=false）；行区间 [r0, r0+n) 与另一 micro-batch 的区间互不重叠。
+static void hand_off_pp(Engine* E, Card& c, Card& p, int n, int r0, cudaEvent_t evP, cudaEvent_t evC) {
+    const size_t ldc = E->o.maxctx / CAND_BS + 1;
+    const size_t b0 = (size_t)n * HC * D * 4, b1 = (size_t)n * HC * 4, b2 = (size_t)n * ITOPK * 4, b3 = (size_t)n * ldc;
+    const size_t o0 = (size_t)r0 * HC * D * 4, o1 = (size_t)r0 * HC * 4, o2 = (size_t)r0 * ITOPK * 4, o3 = (size_t)r0 * ldc;
+    DCK(cudaEventRecord(evP, p.st));
+    DCK(cudaStreamWaitEvent(c.st, evP, 0));
+    DCK(cudaMemcpyPeerAsync(c.h + o0, c.dev, p.h + o0, p.dev, b0, c.st));
+    DCK(cudaMemcpyPeerAsync(c.pre + o1, c.dev, p.pre + o1, p.dev, b1, c.st));
+    DCK(cudaMemcpyPeerAsync(c.sel + o2, c.dev, p.sel + o2, p.dev, b2, c.st));
+    DCK(cudaMemcpyPeerAsync(c.cand + o3, c.dev, p.cand + o3, p.dev, b3, c.st));
+    DCK(cudaEventRecord(evC, c.st));
+}
+
 static void xzero(Engine* E, void* p, size_t b) {
     if (E->hostx || E_xhybrid) memset(p, 0, b);   // [dsv4-nc4-xhybrid] host 环用 memset
     else DCK(cudaMemset(p, 0, b));
@@ -3561,6 +3578,8 @@ Engine* create(const Options& opt) {
             DCK(cudaEventCreateWithFlags(&c.st_free[i], cudaEventDisableTiming));
         }
         DCK(cudaEventCreateWithFlags(&c.ev, cudaEventDisableTiming));
+        DCK(cudaEventCreateWithFlags(&c.ev2, cudaEventDisableTiming));   // [dsv4-nc2]
+        DCK(cudaEventCreateWithFlags(&c.ev2b, cudaEventDisableTiming));   // [dsv4-nc2]
         DCK(cudaEventCreateWithFlags(&c.ev_dyn, cudaEventDisableTiming));
         DCK(cudaEventCreateWithFlags(&c.ev_brw, cudaEventDisableTiming));
         DCK(cudaEventCreateWithFlags(&c.ev_route, cudaEventDisableTiming));
@@ -11292,6 +11311,47 @@ static void forward(Engine* E, int s, int n) {
         for (int l = 0; l < NL; l++) {
             moe_process(E, l);
             if (l + AHEAD < NL) enq(l + AHEAD);
+        }
+        DCK(cudaSetDevice(E->cards.back().dev));
+        return;
+    }
+    static const bool pfpp = getenv("DSV4_PFPP") != nullptr;   // [dsv4-nc2] prefill 层间流水 micro-batch ×2
+    if (pfpp && (int)E->cards.size() == 2 && n >= 2048) {
+        // A 半行 [s, s+pa)、B 半行 [s+pa, s+n)：card0 连续跑 A.L0-24、B.L0-24（两段行区间独立不冲突），
+        // card1 等 A hand_off 后跑 A.L25-39（与 card0 的 B 并行），再等 B hand_off 跑 B.L25-39。
+        // B 段用独立 xseq 域（A/B 层内 LL12 交换的 tag 错开）；两段窗口 KV 依赖各自卡内本地化
+        // （B.L0-24 的窗口=A 尾部 L0-24 的 KV 在 card0，B.L25-39 的在 card1，同流保序无竞态）。
+        // cone 修剪在 PP 路径禁用（纯显存优化数值无影响，KV 全行写池）。
+        Card& c0 = E->cards[0];
+        Card& c1 = E->cards[1];
+        const int pa = n / 2, pb = n - pa;
+        const int selkA = 0, selkB = 0;
+        DCK(cudaSetDevice(c0.dev));
+        for (int l = c0.l0; l < c0.l1; l++) {
+            kv_in(E, l, s, pa);
+            layer_fwd(E, l, s, pa, const_cast<int*>(&selkA));
+            kv_out(E, l, s, pa);
+        }
+        hand_off_pp(E, c1, c0, pa, 0, c0.ev, c1.ev);
+        DCK(cudaSetDevice(c1.dev));
+        for (int l = c1.l0; l < c1.l1; l++) {
+            kv_in(E, l, s, pa);
+            layer_fwd(E, l, s, pa, const_cast<int*>(&selkA));
+            kv_out(E, l, s, pa);
+        }
+        E->xseq++;   // [dsv4-nc2] B 段独立 tag 域（A 段已用当前 xseq）
+        DCK(cudaSetDevice(c0.dev));
+        for (int l = c0.l0; l < c0.l1; l++) {
+            kv_in(E, l, s + pa, pb);
+            layer_fwd(E, l, s + pa, pb, const_cast<int*>(&selkB));
+            kv_out(E, l, s + pa, pb);
+        }
+        hand_off_pp(E, c1, c0, pb, pa, c0.ev2, c1.ev2);
+        DCK(cudaSetDevice(c1.dev));
+        for (int l = c1.l0; l < c1.l1; l++) {
+            kv_in(E, l, s + pa, pb);
+            layer_fwd(E, l, s + pa, pb, const_cast<int*>(&selkB));
+            kv_out(E, l, s + pa, pb);
         }
         DCK(cudaSetDevice(E->cards.back().dev));
         return;
