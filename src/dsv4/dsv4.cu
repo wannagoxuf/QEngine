@@ -11370,7 +11370,6 @@ static void forward(Engine* E, int s, int n) {
         for (int l = c0.l0; l < c0.l1; l++) {
             kv_in(E, l, s, pa);
             layer_fwd(E, l, s, pa, const_cast<int*>(&selkA));
-            g_pre0_dbg = c0.pre;   // 保存交换前 pre 基址
             kv_out(E, l, s, pa);
         }
         hand_off_pp(E, c1, c0, pa, 0, c0.ev, c1.ev);
