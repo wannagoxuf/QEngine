@@ -1929,6 +1929,9 @@ class Generator:
             elif getattr(self.profile, "is_dsv4", False):
                 # DeepSeek-V4.1 (dsv4_chat): enable_thinking ends the prompt with <think> or </think>; the loop guard's
                 # thinking turn renders the same messages with thinking on
+                # [2026-12-15 主人令] preserve thinking 默认打开：历史中的思考段保留进上下文（模板 drop_thinking
+                # 默认 true=丢弃）；请求显式传 drop_thinking 时以请求为准
+                kw.setdefault("drop_thinking", False)
                 text = self.tmpl.render(r_msgs, r_tools, **kw)
                 if guard and guard_think and getattr(self.args, "loop_guard_think", 0) > 0 and kw.get("enable_thinking") is False \
                         and self.can_force and text.endswith("</think>"):
