@@ -1032,6 +1032,12 @@ public:
     double ds_T[6] = {22.3, 29.3, 36.8, 42.3, 48.4, 54.1};   // R20: ms per call verifying n drafts (EWMA, n = 0..5)
     // sequence state
     int pos = 0;
+    // [dsv4-conc-p1] 当前激活的窗口环槽位（0/1）：decode/prefill 的 kvw / kvsnap / 对端环实参一律由 slot_kvw 等
+    // 访问器按此取；slot 1 = 第二活跃序列自己的环。默认恒 0 → 单序列行为与旧路径逐位一致（硬验收）。
+    int active_slot_pair = 0;
+    // [dsv4-conc-p1] 槽位归属：!= -1 = 某条 parked 序列的窗口环仍驻留该槽（seq_park 的 keep_ring 模式）。
+    // 新建序列要占用该槽前必须先 seq_res_free(id)（或由 set_slot_pair 拒绝）：环没进 blob，槽被覆盖即不可恢复。
+    int ring_owner[2] = {-1, -1};   // （两个元素都显式写出：不玩"位置即语义"的聚合初始化）
     int dyn_clock = 0;
     int seed_dc = 0;                    // [dsv4-rel-tierreset]
     float seed_swap_credit = 0.f, seed_nv_credit = 0.f;   // review rel3 H1: the admission rate limiters too
@@ -7070,6 +7076,14 @@ static bool x2q_on(const Engine* E, const Layer& W, int n) {
         if (!W.ash[j].wo_b.sq || W.ash[j].ng <= 0 || !E->cards[j].d_di8) return false;
     return true;
 }
+// [dsv4-conc-p1] 窗口环槽位访问器：所有 kvw / kvsnap / 对端环的实参都从这里取。slot 0 = 原指针（单序列路径
+// 逐位不变），slot 1 = 第二活跃序列的独立环；两序列切换只换指针，不搬环数据（每序列 ~10 MB/卡）。
+// 非环模式（kvw1 == nullptr）回退 slot 0。
+static inline bf16* slot_kvw(const Layer& W, int slot) { return slot == 1 && W.kvw1 ? W.kvw1 : W.kvw; }
+static inline bf16* slot_kvsnap(const Layer& W, int slot) { return slot == 1 && W.kvsnap1 ? W.kvsnap1 : W.kvsnap; }
+static inline bf16* slot_ring(const Layer::AShare& A, int slot) { return slot == 1 && A.ring1 ? A.ring1 : A.ring; }
+// 当前序列的槽位（把 0/1 之外的脏值收敛到 0：只有两个槽）
+static inline int cur_slot(const Engine* E) { return E->active_slot_pair == 1 ? 1 : 0; }
 // R9: one card's share in 3 stages (0: wq_b; 1: rope, attention, wo_a, X2 push; 2: X2 pulls, wo_b, X3 push); attn_split
 // issues each stage on all cards before the next, so no card waits for the host to enqueue another card's whole share
 // (nsys R9: the owner's share started ~65 us after its X1 push)
@@ -7163,8 +7177,8 @@ static void attn_split(Engine* E, Card& c, const Layer& W, int l, int s, int n, 
     // X1 from the owner: qr [n][1280] fp32, window rows [n][512] bf16 (= 256 u32), selection [n][512] when used
     void* q1 = qrb_on() ? (void*)c.qrb : (void*)c.qr;
     const int qw1 = qrb_on() ? QLR / 2 : QLR;
-    XSeg g1 = nsel ? xseg({{q1, qw1, qw1, 0, -1}, {W.kvw, HD / 2, HD / 2, s, W.kmask}, {c.sel, ITOPK, ITOPK, 0, -1}})
-                   : xseg({{q1, qw1, qw1, 0, -1}, {W.kvw, HD / 2, HD / 2, s, W.kmask}});
+    XSeg g1 = nsel ? xseg({{q1, qw1, qw1, 0, -1}, {slot_kvw(W, cur_slot(E)), HD / 2, HD / 2, s, W.kmask}, {c.sel, ITOPK, ITOPK, 0, -1}})
+                   : xseg({{q1, qw1, qw1, 0, -1}, {slot_kvw(W, cur_slot(E)), HD / 2, HD / 2, s, W.kmask}});
     // review r10 M2: a kv source's new compressed rows (ckv, index keys) ride in X1 (LL12: data and tag in one store),
     // not as a CE copy published only by later LL12 words
     const bool cx = is_kv_src(l) && W.ratio;
@@ -7184,15 +7198,15 @@ static void attn_split(Engine* E, Card& c, const Layer& W, int l, int s, int n, 
         const Layer::AShare& A = W.ash[j];
         if (stage == 0 && j != oi) {
             void* qp = qrb_on() ? (void*)k.qrb : (void*)k.qr;
-            XSeg gp = nsel ? xseg({{qp, qw1, qw1, 0, -1}, {A.ring, HD / 2, HD / 2, s, ARING - 1}, {k.sel, ITOPK, ITOPK, 0, -1}})
-                           : xseg({{qp, qw1, qw1, 0, -1}, {A.ring, HD / 2, HD / 2, s, ARING - 1}});
+            XSeg gp = nsel ? xseg({{qp, qw1, qw1, 0, -1}, {slot_ring(A, cur_slot(E)), HD / 2, HD / 2, s, ARING - 1}, {k.sel, ITOPK, ITOPK, 0, -1}})
+                           : xseg({{qp, qw1, qw1, 0, -1}, {slot_ring(A, cur_slot(E)), HD / 2, HD / 2, s, ARING - 1}});
             if (cx) {
                 xseg_add(gp, k.src[csi].ckv + (size_t)cg0 * HD, HD / 2, HD / 2, cng);
                 xseg_add(gp, k.src[csi].ik + (size_t)cg0 * IDIM, IDIM / 2, IDIM / 2, cng);
             }
             xpull(k, gp, n, k.rx1, tag);
         }
-        attn_share(E, k, j, W, l, s, n, nsel, kind, j == oi ? W.kvw : A.ring, j == oi ? W.kmask : ARING - 1, tag, stage);
+        attn_share(E, k, j, W, l, s, n, nsel, kind, j == oi ? slot_kvw(W, cur_slot(E)) : slot_ring(A, cur_slot(E)), j == oi ? W.kmask : ARING - 1, tag, stage);
     };
     int ord[NCMAX], no = 0;   // stages 0, 1: owner first; stage 2: the others first (the owner then waits for their X3)
     ord[no++] = oi;
@@ -7789,7 +7803,7 @@ static void attention(Engine* E, Card& c, const Layer& W, int l, int s, int n, i
     // [dsv4-rel2-p1] window rows: a prefill call addresses the scratch by absolute position, a pass (<= MAXR rows) the
     // ring (row p & kmask)
     DCHECK(!W.dspark || n <= MAXR, "drafter stage with %d rows", n);
-    bf16* const kvb = n > MAXR ? kv_pf(W) : W.kvw;
+    bf16* const kvb = n > MAXR ? kv_pf(W) : slot_kvw(W, cur_slot(E));   // [dsv4-conc-p1] 按当前槽位取环
     const int kvm = n > MAXR ? -1 : W.kmask;
     // q low rank; decode (R8): x quantized once for wq_a and wkv (both quantized it in every GEMV block: 25 + 21 us
     // per layer for 9 MB of weights)
