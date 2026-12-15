@@ -2903,8 +2903,8 @@ static void hand_off_pp(Engine* E, Card& c, Card& p, int n, int r0, cudaEvent_t 
         float* dp0 = c.pre; float* dp1 = c.pre + 20480;
         float* sp0 = p.pre; float* sp1 = p.pre + 20480;
         {   // [dsv4-nc2] 组合矩阵：stream × 大小 × 双侧偏移（完整复刻正式调用的变量空间）
-            cudaStream_t streams[3] = {0, c1.st, c0.st};
-            const char* snm[3] = {"默认流", "c1.st", "c0.st"};
+            cudaStream_t streams[3] = {0, E->cards[1].st, E->cards[0].st};
+            const char* snm[3] = {"默认流", "card1.st", "card0.st"};
             size_t sizes[2] = {81920, 1024};
             int dr0[2] = {81920, 0};
             int sr0[2] = {81920, 0};
