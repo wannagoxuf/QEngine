@@ -2910,7 +2910,7 @@ static void hand_off_pp(Engine* E, Card& c, Card& p, int n, int r0, cudaEvent_t 
                     cudaGetErrorString(e__), cudaGetErrorString(e2__));
         }
         for (int ci = 0; ci < 2; ci++) {
-            const float* s = ci ? (const void*)sp1 : (const void*)sp0;
+            const float* s = ci ? (const float*)sp1 : (const float*)sp0;
             cudaError_t e__ = cudaMemcpyAsync((void*)dp0, s, 1024, cudaMemcpyDeviceToDevice);
             cudaError_t e2__ = cudaDeviceSynchronize();
             fprintf(stderr, "[matrix %s] copy=%s sync=%s\n", ci ? "src+81920" : "src+0",
