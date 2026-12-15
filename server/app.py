@@ -2090,6 +2090,8 @@ class Generator:
         for j in jobs:
             try:
                 pos = self.engine.prefill_pos(j.slot)
+                if pos < 0:   # [dsv4] start() ran the whole prompt and start_finish released the sequence:
+                    pos = len(j.ids)   # -1 here means every row is computed; let the stock math produce the final numbers
                 if pos <= getattr(j, "pf0", 0):  # done (-1: finish_start counts it), or no rows yet (Flash-Next mode B
                     continue  # moves them only at its finish): the row keeps its elapsed time
                 p0 = getattr(j, "pf0", 0)

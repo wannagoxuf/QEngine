@@ -105,6 +105,7 @@ class Stats:
     def prefill_start(self, job):
         with self.lock:
             j = self.jobs.get(id(job))
+            print(f"[dbg] prefill_start id={id(job)} hit={j is not None} state={j.get('state') if j else None}", flush=True)   # dbg
             if j and j["state"] == "queued":
                 j["state"], j["t_p"], j["prefill_tok"] = "prefill", time.time(), 0
 
@@ -113,6 +114,7 @@ class Stats:
         """a prompt chunk was fed: fed tokens of the prompt are in, reused of them came from the cache"""
         with self.lock:
             j = self.jobs.get(id(job))
+            print(f"[dbg] progress id={id(job)} hit={j is not None} fed={fed} reused={reused}", flush=True)   # dbg
             if j and j["state"] == "prefill":
                 j["prefill_tok"] = max(fed - (reused or 0), 0)
                 j["cached"] = reused or 0
