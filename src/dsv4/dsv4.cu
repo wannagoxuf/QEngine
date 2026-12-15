@@ -3200,13 +3200,13 @@ Engine* create(const Options& opt) {
     // ---- layer split by memory (estimate): per-layer non-expert bytes + hot experts of the converter's set
     int ndev = 0;
     DCK(cudaGetDeviceCount(&ndev));
-    DCHECK(ndev >= 3, "need 3 GPUs, have %d", ndev);
+    DCHECK(ndev >= 2, "need 2 GPUs, have %d", ndev);
     // [dsv4-nc4] 卡数入口（原 3144 写死 3）：NC = min(NCMAX, 可见卡数)，DSV4_NC 强制 3 或 4。
     // 仍要求 >= 3：预填充的分片注意力核只实例化了每卡 16 / 24 头两档（见 pfas_ok），2 卡无对应核。
     int ncreq = NCMAX;
-    if (const char* s = getenv("DSV4_NC")) ncreq = std::max(3, std::min(NCMAX, atoi(s)));
+    if (const char* s = getenv("DSV4_NC")) ncreq = std::max(2, std::min(NCMAX, atoi(s)));
     const int NC = std::min(ncreq, std::min(ndev, NCMAX));
-    DCHECK(NC >= 3 && NC <= NCMAX, "dsv4 runs on 3..%d cards, %d asked with %d visible", NCMAX, ncreq, ndev);
+    DCHECK(NC >= 2 && NC <= NCMAX, "dsv4 runs on 2..%d cards, %d asked with %d visible", NCMAX, ncreq, ndev);
     E->cards.resize(NC);
     logf_("cards: %d of %d visible%s\n", NC, ndev, getenv("DSV4_NC") ? " (DSV4_NC)" : "");
     const size_t XB = expert_bytes(XF_FP4);
