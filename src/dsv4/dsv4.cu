@@ -6955,8 +6955,8 @@ static void engram(Engine* E, Card& c, const Layer& W, int l, int s, int n) {
     }
     if (E->eg_nvme) {   // lossless rows fetched from NVMe (prefetched at the start of the forward)
         if (!(E->eg_batch_s + tl_row0 == s && tl_row0 + n <= E->eg_batch_n))
-            logf_("eg DBG: batch_s=%d batch_n=%d tl_row0=%d s=%d n=%d l=%d\n",
-                  E->eg_batch_s, E->eg_batch_n, tl_row0, s, n, l);
+            logf_("eg DBG: batch_s=%d batch_n=%d tl_row0=%d s=%d n=%d l=%d tid=%ld\n",
+                  E->eg_batch_s, E->eg_batch_n, tl_row0, s, n, l, (long)gettid());
         DCHECK(E->eg_batch_s + tl_row0 == s && tl_row0 + n <= E->eg_batch_n,
                "engram batch mismatch");   // (R19: a pipelined pass's micro-batches are row ranges of the batch)
         auto tw = clk::now();
@@ -11329,6 +11329,7 @@ static void forward(Engine* E, int s, int n) {
         Card& c1 = E->cards[1];
         const int pa = n / 2, pb = n - pa;
         const int selkA = 0, selkB = 0;
+        logf_("pp DBG: PP 分支进入 s=%d n=%d tid=%ld\n", s, n, (long)gettid());
         DCK(cudaSetDevice(c0.dev));
         for (int l = c0.l0; l < c0.l1; l++) {
             kv_in(E, l, s, pa);
@@ -11344,6 +11345,7 @@ static void forward(Engine* E, int s, int n) {
         }
         E->xseq++;   // [dsv4-nc2] B 段独立 tag 域（A 段已用当前 xseq）
         tl_row0 = pa;   // [dsv4-nc2] B 段的 Engram batch 内行偏移（eg DBG 实证：chunk0 n=10240 拆 A/B 各 5120，
+        logf_("pp DBG: tl_row0=pa(%d) s=%d pb=%d tid=%ld\n", pa, s, pb, (long)gettid());
         DCK(cudaSetDevice(c0.dev));   //  对账 eg_batch_s(0) + tl_row0(5120) == s(5120)）
         for (int l = c0.l0; l < c0.l1; l++) {
             kv_in(E, l, s + pa, pb);
