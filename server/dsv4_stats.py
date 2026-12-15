@@ -116,6 +116,10 @@ class Stats:
             if j and j["state"] == "prefill":
                 j["prefill_tok"] = max(fed - (reused or 0), 0)
                 j["cached"] = reused or 0
+                now = time.time()
+                if now > j.get("t_p", 0):   # [dsv4-nc4-fair] live tok/s: the dashboard's prefill column
+                    j["prefill_tps"] = j["prefill_tok"] / (now - j["t_p"])   # was only computed at prefill_done
+
 
     @_safe
     def prefill_done(self, job, reused, pf_s=None):

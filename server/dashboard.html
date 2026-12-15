@@ -267,6 +267,17 @@ function render(s) {
     const conv = n => `${n} ${T[LANG].conv(n)}`;
     $("poolnote").textContent = `${t("archive")}: ${conv(a.ram)} ${t("in_ram")} (${fmt(a.ram_bytes / 2 ** 30, 1)} GB), ${conv(a.disk)} ${t("on_disk")} `
       + `(${fmt(a.disk_bytes / 2 ** 30, 1)} GB) · ${t("events")}: ${t("grow")} ${ev.grow}, ${t("move")} ${ev.move}, ${t("evict")} ${ev.evict} · ${t("paused")} ${en.paused ?? 0} (${t("pause")} ${ev.pause ?? 0}, ${t("resume")} ${ev.resume ?? 0})`;
+  } else if (en.kvpool) {   // DSV4: the pool is per-card VRAM slots + a host pinned side; held = the active sequence's positions
+    const kv = en.kvpool, kb = en.kvhost || {};
+    const vram = kv.vram_mb_card || 0, host = kb.pinned_mb || 0, tot = Math.max(vram + host, 1);
+    const seg = (l, w, col, label, title) => `<div class="seg" title="${title}" style="left:${100 * l / tot}%;width:${100 * w / tot}%;background:${col}"><span>${label}</span></div>`;
+    let html = seg(0, vram, "var(--pre)55", "VRAM", `VRAM expert/KV pool: ${fmt(vram)} MB`);
+    if (host) html += seg(vram, host, "#888855", "host", `host pinned KV/archive: ${fmt(host)} MB`);
+    $("poolbar").innerHTML = html;
+    $("poollegend").innerHTML = `<span>VRAM pool ${big(vram)} MB</span><span>host pinned ${big(host)} MB</span>`
+      + `<span>parked conversations ${kv.parked_vram || 0}</span><span>held ${big(en.held || 0)} tok</span>`;
+    const ar = en.archive || {};
+    $("poolnote").textContent = `archive: ${ar.entries || 0} entries (${fmt((ar.bytes || 0) / 2 ** 30, 1)} GB) · KV moves ${kv.moved || 0}, evicted ${kv.evicted || 0}, dropped ${kv.dropped || 0} · in place ${kv.in_place || 0}, from host ${kv.from_host || 0}`;
   }
 
   // GPUs
