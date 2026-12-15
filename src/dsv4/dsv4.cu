@@ -3294,7 +3294,7 @@ Engine* create(const Options& opt) {
               E_pfxb_n, g_pfxa_bytes / 1e9, E_pfxb_min);
     }
     // [dsv4-rel-hostx]: through host memory the head split needs the Q8_0 head (whole-row copies, no remote stores)
-    E->hsplit = o.hsplit && E->asplit && NC >= 3 && (!E->hostx || !o.gguf_model.empty());   // [dsv4-nc2] 汇聚 two-peers 假设，2 卡先禁（head 全在最后卡）
+    E->hsplit = o.hsplit && E->asplit && NC >= 2 && (!E->hostx || !o.gguf_model.empty());   // [dsv4-nc2] 汇聚 two-peers 假设，2 卡先禁（head 全在最后卡）
     if (o.borrow && !E->borrow && !E->gborrow) logf_("workspace borrowing off (needs the expert split and the FP4 dynamic tier)\n");   // r9 L5
     if (o.hsplit && !E->hsplit) logf_("output head split off (needs P2P between every pair)\n");
     ldtl("peer setup");   // R24 [dsv4-r24-load] load timeline
@@ -11471,7 +11471,7 @@ static void cap_step(Engine* E, int s, bool async) {
             const int N = V - E->hr[last];
             if (E->head_qk[last].sq) linq(c, E->head_qk[last], xx, D, 1, c.d_logits + E->hr[last], V);
             else k_gemv_bf16<1><<<cdiv(N, 8), 256, 0, c.st>>>(E->head_k[last], N, D, xx, D, c.d_logits + E->hr[last], V);
-            k_argmax_comb<<<1, 1024, 0, c.st>>>(c.d_logits, E->hr[last], V, c.rxx + 1, c.rxx + 2, NC > 3 ? c.rxx + 3 : nullptr, tag + 1, c.d_tok);   // [dsv4-nc4] 合并 NC-1 个 peer 的字
+            k_argmax_comb<<<1, 1024, 0, c.st>>>(c.d_logits, E->hr[last], V, c.rxx + 1, NC > 2 ? c.rxx + 2 : nullptr, NC > 3 ? c.rxx + 3 : nullptr, tag + 1, c.d_tok);   // [dsv4-nc2] src1=nullptr=单 peer（内核 nullptr guard 跳过）   // [dsv4-nc4] 合并 NC-1 个 peer 的字
         } else {
             head_gemv(E, xx, 1);
             k_argmax<<<1, 1024, 0, c.st>>>(c.d_logits, V, c.d_tok);
