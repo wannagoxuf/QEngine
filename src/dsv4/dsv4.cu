@@ -2918,8 +2918,8 @@ static void hand_off_pp(Engine* E, Card& c, Card& p, int n, int r0, cudaEvent_t 
             // 4 发小拷贝：card0→card1 的 1KB（偏移用字节）
             const void* ds = (const char*)cs[ci].d + cs[ci].off;
             const void* ss = (const char*)cs[ci].s + cs[ci].off;
-            cudaError_t e__ = cudaMemcpyAsync((void*)ds, ss, 1024, cudaMemcpyDeviceToDevice, c.st);
-            cudaError_t e2__ = cudaStreamSynchronize(c.st);
+            cudaError_t e__ = cudaMemcpyAsync((void*)ds, ss, 1024, cudaMemcpyDeviceToDevice);
+            cudaError_t e2__ = cudaDeviceSynchronize();
             fprintf(stderr, "[matrix %d %s] copy=%s sync=%s\n", ci, cs[ci].nm,
                     cudaGetErrorString(e__), cudaGetErrorString(e2__));
             cudaGetLastError();
