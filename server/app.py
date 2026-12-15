@@ -1015,7 +1015,15 @@ GEN_TURNS_TOKENS = int(os.environ.get("QE_GEN_TURNS_TOKENS", 8_000_000))
 # conversely drags down the total throughput) QE_MAX_ACTIVE=1: one request runs fully (prefill+decode to the end)
 # before the next one is admitted, with queued requests waiting in the queue. 0 (default): the original concurrent
 # scheduling.
-MAX_ACTIVE = max(0, int(os.environ.get("QE_MAX_ACTIVE", "0") or 0))
+MAX_ACTIVE = max(0, int(os.environ.get("QE_MAX_ACTIVE", "") or 0))
+if not MAX_ACTIVE:  # [dsv4-serial] fallback for a container without the env (docker cp + restart): a marker file
+    try:  # next to this script; content: an integer (0 = off)
+        _MF = os.path.join(os.path.dirname(os.path.abspath(__file__)), "qe_max_active")
+        if os.path.exists(_MF):
+            with open(_MF) as _f:
+                MAX_ACTIVE = max(0, int(_f.read().strip() or 0))
+    except Exception:
+        MAX_ACTIVE = 0
 
 
 _TC_BLOCK = re.compile(r"(<tool_call>)(.*?)(</tool_call>)", re.S)
