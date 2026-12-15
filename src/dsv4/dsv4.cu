@@ -7540,7 +7540,7 @@ static void attn_share(Engine* E, Card& k, int ki, const Layer& W, int l, int s,
             if (nj > 2) t2 = xseg({{o2 + (size_t)W.ash[js[2]].g0 * OLR, OG * OLR, W.ash[js[2]].ng * OLR, 0, -1}});
         }
         if (nj == 1)   // [dsv4-nc2] 单对端：xpull2 的两 peer 假设不成立
-            xpull(k, t0, k.rx2 + (size_t)js[0] * MAXR * X2W, tag + 1);
+            xpull(k, t0, n, k.rx2 + (size_t)js[0] * MAXR * X2W, tag + 1);
         else
             xpull2(k, t0, k.rx2 + (size_t)js[0] * MAXR * X2W, t1, k.rx2 + (size_t)js[1] * MAXR * X2W, n, tag + 1,
                    nj > 2 ? &t2 : nullptr, nj > 2 ? k.rx2 + (size_t)js[2] * MAXR * X2W : nullptr);
@@ -7617,7 +7617,7 @@ static void attn_split(Engine* E, Card& c, const Layer& W, int l, int s, int n, 
         const Layer::AShare &B1 = W.ash[nj > 1 ? js[1] : js[0]];   // [dsv4-nc2] nj==1 时占位（u1 不构造）
         XSeg u0 = xseg({{c.ao + B0.n0, D, B0.nn, 0, -1}}), u1{}, u2{};
         if (nj == 1) {   // [dsv4-nc2] 单对端：单 pull
-            xpull(c, u0, c.rx3 + (size_t)js[0] * MAXR * X3W, tag + 2);
+            xpull(c, u0, n, c.rx3 + (size_t)js[0] * MAXR * X3W, tag + 2);
         } else {
             u1 = xseg({{c.ao + B1.n0, D, B1.nn, 0, -1}});
             if (nj > 2) u2 = xseg({{c.ao + W.ash[js[2]].n0, D, W.ash[js[2]].nn, 0, -1}});
