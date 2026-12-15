@@ -1750,7 +1750,9 @@ static void dfree(void* p, size_t b) {   // R23 (review r22 L8): a dmalloc'd buf
 static const bool g_kring = getenv("DSV4_NOKVRING") == nullptr;
 static double kv_bytes(const Options& o, bool main) {
     if (!g_kring) return (double)o.maxctx * HD * 2;
-    return (double)(4 * 256 + (main ? o.chunk + 128 : 0)) * HD * 2;   // [dsv4-conc-p1] 两个槽位的 ring + 快照环（+ scratch）
+    // [dsv4-conc-p1] 仍按单序列口径（ring + 快照环 + scratch）：slot 1 的环（+512 KB/层，约 +20 MB/卡）不进
+    // 这份"层切分 / tier 配比"估算——保住 nc4 基线的层分配与专家池配比逐位可比；真实占用由 dmalloc 记账。
+    return (double)(2 * 256 + (main ? o.chunk + 128 : 0)) * HD * 2;   // ring + snapshot ring (+ scratch)
 }
 static void kv_alloc(Engine* E, Layer& W, bool main);
 // [dsv4-rel2-p1b] the indexer's score workspace tiled over the keys: S holds 64 query rows x 32 heads x IDX_TK keys
