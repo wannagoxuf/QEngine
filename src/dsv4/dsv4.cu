@@ -6476,6 +6476,7 @@ void reset(Engine* E) {
     seq_stats_flush(E);
     E->nfwd++;
     E->pos = 0;
+    E->active_slot_pair = 0;   // [dsv4-conc-p1] 新序列默认槽 0（要 slot 1 由 set_slot_pair 在 prefill 前显式选）
     E->cone_min = 0;   // [dsv4-pf15-cone]
     E->xcone_prev = false;   // [dsv4-xcall]
     E->xpend_until = 0;
@@ -11778,6 +11779,14 @@ static void xcone_flush(Engine* E, const char* why) {
     if (sr >= 0) snap_mark(E, sr);
 }
 int prefill(Engine* E, const std::vector<int>& ids, std::vector<float>* nll, std::vector<int>* am_all, int follow) {
+    // [dsv4-conc-p1] 新序列要写当前槽位的环：若该槽还挂着一条 parked 序列的驻留环（keep_ring 模式），
+    // 环被覆盖即不可恢复——显式作废归属并告警（那条序列的 blob 不含环，unpark 会被 seq_load_i 拒绝：
+    // 只会丢一条缓存项，绝不会读错状态）。
+    if (g_kring && E->pos == 0 && E->ring_owner[cur_slot(E)] != -1) {
+        logf_("WARNING concurrency: slot %d ring reused by a new sequence (parked id %d loses its window ring)\n",
+              cur_slot(E), E->ring_owner[cur_slot(E)]);
+        E->ring_owner[cur_slot(E)] = -1;
+    }
     follow = std::max(0, follow);
     // [dsv4-xcall] a pending held state continues only through a coned prefill of >= xcone_need() rows (this call + the
     // rows later calls still feed); else it is completed first
@@ -12346,13 +12355,16 @@ int trim(Engine* E, int L) {
 // (the path trim / snap_restore take): exact by construction.
 namespace {
 struct SeqHdr {
-    uint32_t magic = 0x31515344u, ver = 4;   // 2: [dsv4-rel2-p1] kring; 3: [dsv4-rel4-p2] park; 4: [dsv4-xcall] xpend
+    uint32_t magic = 0x31515344u, ver = 5;   // 2: [dsv4-rel2-p1] kring; 3: [dsv4-rel4-p2] park; 4: [dsv4-xcall] xpend;
+                                            // 5: [dsv4-conc-p1] ring_slot / ring_live（ver 5 的 blob 与旧版互不接受）
     int pos = 0, lo = 0, slo = 0, shi = 0, cone_min = 0, snap_pos = -1, snap_cone = 0, mh_pos0 = 0, mh_n = 0, ntok = 0, maxctx = 0, dspark = 0;
     int tc[4] = {}, tail_n[4] = {};
     int ds_plain = 0, ds_probe = 0, ds_cnt = 0, lk_hold = 0;
     double ds_ms_spec = 0, ds_ms_plain = 0, ds_wms = 0, ds_wtok = 0, ds_lam = 0;
     int kring = 0;   // [dsv4-rel2-p1] window K/V as rings: the whole ring + the snapshot ring instead of row ranges
     int parked = 0;  // [dsv4-rel4-p2] 1 = seq_park's blob: the src rows stay with the engine (not in the blob)
+    int ring_slot = 0;   // [dsv4-conc-p1] 这条序列绑定的窗口环槽位（0/1）：unpark 恢复到同一槽，不跨槽搬环
+    int ring_live = 0;   // [dsv4-conc-p1] 1 = 环留在引擎的槽位上（keep_ring park）：blob 不含环字节，恢复只换指针
     int xpend = 0;   // [dsv4-xcall] the last chunk skipped layers 21-39 (Engine::xcone_prev)
     int xpend_until = 0;   // [dsv4-xcall] review M1
 };
@@ -12365,23 +12377,27 @@ struct SeqPiece {   // one device range of the blob
 void seq_pieces(Engine* E, const SeqHdr& h, std::vector<SeqPiece>& v) {
     const int srcs[4] = {2, 8, 14, 20};
     if (h.kring) {   // [dsv4-rel2-p1] the ring (positions pos - ARING .. pos - 1), the snapshot ring when one is held
-        for (int r = 0; r < (h.snap_pos >= 0 ? 2 : 1); r++) {
-            for (int l = 0; l < NL; l++)
-                v.push_back({E->L[l].card, r ? E->L[l].kvsnap : E->L[l].kvw, (size_t)ARING * HD * 2});
-            if (h.dspark)
-                for (int k = 0; k < 3; k++)
-                    v.push_back({(int)E->cards.size() - 1, r ? E->M[k].kvsnap : E->M[k].kvw, (size_t)ARING * HD * 2});
+        // [dsv4-conc-p1] 按序列绑定的槽位导出/导入；ring_live = 环留在槽位上（keep_ring park）→ 本 blob 不带环字节
+        const int sl = h.ring_slot == 1 ? 1 : 0;
+        if (!h.ring_live) {
+            for (int r = 0; r < (h.snap_pos >= 0 ? 2 : 1); r++) {
+                for (int l = 0; l < NL; l++)
+                    v.push_back({E->L[l].card, r ? slot_kvsnap(E->L[l], sl) : slot_kvw(E->L[l], sl), (size_t)ARING * HD * 2});
+                if (h.dspark)
+                    for (int k = 0; k < 3; k++)
+                        v.push_back({(int)E->cards.size() - 1, r ? slot_kvsnap(E->M[k], sl) : slot_kvw(E->M[k], sl), (size_t)ARING * HD * 2});
+            }
         }
     }
     for (int r = 0; r < 2 && !h.kring; r++) {   // window rows: [lo, pos), then the snapshot's [slo, shi) (empty: shi <= slo)
         const int a = r ? h.slo : h.lo, n = r ? h.shi - h.slo : h.pos - h.lo;
         if (n <= 0) continue;
         for (int l = 0; l < NL; l++)
-            v.push_back({E->L[l].card, E->L[l].kvw + (size_t)a * HD, (size_t)n * HD * 2});
+            v.push_back({E->L[l].card, slot_kvw(E->L[l], h.ring_slot == 1 ? 1 : 0) + (size_t)a * HD, (size_t)n * HD * 2});
         if (h.dspark)
             for (int k = 0; k < 3; k++)
-                v.push_back({(int)E->cards.size() - 1, E->M[k].kvw + (size_t)a * HD, (size_t)n * HD * 2});
-    }
+                v.push_back({(int)E->cards.size() - 1, slot_kvw(E->M[k], h.ring_slot == 1 ? 1 : 0) + (size_t)a * HD, (size_t)n * HD * 2});
+    }   // （非环模式 kvw1 为 nullptr，访问器回退 slot 0）
     for (int si = 0; si < 4; si++) {
         const int k = E->L[srcs[si]].card;
         Card& c = E->cards[k];
@@ -12412,7 +12428,7 @@ void seq_sync_all(Engine* E) {
 }
 }  // namespace
 
-size_t seq_bytes(Engine* E, bool park) {
+size_t seq_bytes(Engine* E, bool park, bool keep_ring) {
     if (E->pos <= 0) return 0;
     SeqHdr h;
     h.parked = park;
@@ -12421,6 +12437,8 @@ size_t seq_bytes(Engine* E, bool park) {
     seq_ranges(E, h);
     h.dspark = E->dspark;
     h.kring = g_kring;
+    h.ring_slot = cur_slot(E);   // [dsv4-conc-p1] 序列绑定的槽位（见 set_slot_pair）
+    h.ring_live = keep_ring && park && g_kring ? 1 : 0;   // [dsv4-conc-p1] 环留槽 → blob 不含环
     h.mh_n = E->mh_n;
     for (int i = 0; i < 4; i++) h.tc[i] = E->tc[i];
     std::vector<SeqPiece> v;
@@ -12429,9 +12447,9 @@ size_t seq_bytes(Engine* E, bool park) {
     for (auto& p : v) b += p.bytes;
     return b;
 }
-static size_t seq_save_i(Engine* E, std::vector<uint8_t>& out, bool park);
-size_t seq_save(Engine* E, std::vector<uint8_t>& out) { return seq_save_i(E, out, false); }
-static size_t seq_save_i(Engine* E, std::vector<uint8_t>& out, bool park) {
+static size_t seq_save_i(Engine* E, std::vector<uint8_t>& out, bool park, bool keep_ring);
+size_t seq_save(Engine* E, std::vector<uint8_t>& out) { return seq_save_i(E, out, false, false); }
+static size_t seq_save_i(Engine* E, std::vector<uint8_t>& out, bool park, bool keep_ring) {
     out.clear();
     if (E->pos <= 0 || E->snap_req >= 0 || (int)E->toks.size() != E->pos) return 0;
     seq_quiesce(E);
@@ -12450,6 +12468,8 @@ static size_t seq_save_i(Engine* E, std::vector<uint8_t>& out, bool park) {
     h.maxctx = E->o.maxctx;
     h.dspark = E->dspark;
     h.kring = g_kring;
+    h.ring_slot = cur_slot(E);   // [dsv4-conc-p1] 这条序列绑定的槽位
+    h.ring_live = keep_ring && park && g_kring ? 1 : 0;   // [dsv4-conc-p1] keep_ring park：环留在槽位上
     for (int i = 0; i < 4; i++) h.tc[i] = E->tc[i], h.tail_n[i] = E->tail_n[i];
     h.ds_plain = E->ds_plain;
     h.ds_probe = E->ds_probe;
@@ -12584,8 +12604,10 @@ static int kv_take(Engine* E, int rid) {
 }
 static int seq_load_i(Engine* E, const std::vector<uint8_t>& in, int rid);
 int seq_load(Engine* E, const std::vector<uint8_t>& in) { return seq_load_i(E, in, 0); }
-int seq_park(Engine* E, std::vector<uint8_t>& out) {
-    if (seq_save_i(E, out, true) == 0) return 0;
+// [dsv4-conc-p1] keep_ring = 窗口环留在本序列的槽位上（blob 不含环；unpark 回同一槽只换指针）。
+// 这是阶段 2 "两序列并存、切换零拷贝" 的入口；默认 keep_ring = false，park 的字节与行为与旧版逐位一致。
+int seq_park_ex(Engine* E, std::vector<uint8_t>& out, bool keep_ring) {
+    if (seq_save_i(E, out, true, keep_ring) == 0) return 0;
     const int rid = ++E->kv_rid;
     Engine::KvRes& r = E->kvres[rid];
     for (int si = 0; si < 4; si++) {   // the active run (its used pages) changes owner; the rest is free again
@@ -12596,9 +12618,16 @@ int seq_park(Engine* E, std::vector<uint8_t>& out) {
             if (E->kvown[si][p] == -1) E->kvown[si][p] = p < E->ab[si] + r.np[si] ? rid : 0;
         E->ares[si] = 0;
     }
+    if (keep_ring && g_kring) {   // [dsv4-conc-p1] 环归属记到 rid（cur_slot 在 reset 之前仍是本序列的槽位）
+        const int s = cur_slot(E);
+        if (E->ring_owner[s] != -1 && E->ring_owner[s] != rid)
+            logf_("WARNING concurrency: slot %d ring owner %d replaced by parked id %d\n", s, E->ring_owner[s], rid);
+        E->ring_owner[s] = rid;
+    }
     reset(E);
     return rid;
 }
+int seq_park(Engine* E, std::vector<uint8_t>& out) { return seq_park_ex(E, out, false); }
 int seq_unpark(Engine* E, const std::vector<uint8_t>& in, int id) {
     if (id <= 0) return -1;
     const int r = seq_load_i(E, in, id);
@@ -12608,6 +12637,8 @@ int seq_unpark(Engine* E, const std::vector<uint8_t>& in, int id) {
 void seq_res_free(Engine* E, int id) {
     auto it = E->kvres.find(id);
     if (it == E->kvres.end()) return;
+    for (int s = 0; s < 2; s++)
+        if (E->ring_owner[s] == id) E->ring_owner[s] = -1;   // [dsv4-conc-p1] 驻留环的归属随 id 一起释放
     for (int si = 0; si < 4; si++)
         for (int p = it->second.base[si]; p < it->second.base[si] + it->second.np[si]; p++)
             if (E->kvown[si][p] == id) E->kvown[si][p] = 0;
@@ -12624,6 +12655,19 @@ size_t seq_res_host(Engine* E, int id) {
     auto it = E->kvres.find(id);
     return it == E->kvres.end() ? 0 : it->second.host.size();
 }
+// [dsv4-conc-p1] 新建序列的窗口环槽位（0/1）：必须在引擎无序列时（reset/park 之后、prefill 之前）调用一次。
+// 返回 0 = 已选；-1 = 槽位非法 / 非环模式（kvw1 不存在）；-2 = 引擎还持有序列（先 park 或 reset）；
+// -3 = 该槽还挂着一条 parked 序列的驻留环（先 seq_res_free 那个 id，否则会踩掉它的环）。
+int set_slot_pair(Engine* E, int slot) {
+    if (slot < 0 || slot > 1 || !g_kring) return -1;
+    if (slot == 1 && !E->L[0].kvw1) return -1;
+    if (E->pos > 0) return -2;
+    if (E->ring_owner[slot] != -1) return -3;
+    E->active_slot_pair = slot;
+    logf_("concurrency: new sequence bound to window ring slot %d\n", slot);
+    return 0;
+}
+int slot_pair(Engine* E) { return cur_slot(E); }
 // [dsv4-rel5-p3] the host buffers: pinned MB held (in use + cache), cache MB, counters reused / new pinned / new pageable
 void seq_res_hostinfo(Engine* E, double* pinned_mb, double* cache_mb, long cnt[3]) {
     if (pinned_mb) *pinned_mb = E->kv_pinned / 1e6;
@@ -12657,6 +12701,12 @@ static int seq_load_i(Engine* E, const std::vector<uint8_t>& in, int rid) {
         h.pos <= 0 || h.pos > E->o.maxctx || h.ntok != h.pos || h.lo < 0 || h.lo > h.pos || h.slo < 0 || h.shi > h.lo ||
         h.mh_n < 0 || h.mh_n > WIN || h.snap_pos > h.pos)
         return -1;
+    // [dsv4-conc-p1] 槽位与环形态自洽：ring_live 只在 park（rid > 0）+ 环模式下成立；驻留环必须还属于本 id；
+    // 带环的 blob 只能落到空槽（否则会踩掉另一条序列的驻留环）。
+    if (h.ring_slot < 0 || h.ring_slot > 1 || h.ring_live < 0 || h.ring_live > 1) return -1;
+    if (h.ring_live && (rid <= 0 || !g_kring)) return -1;
+    if (g_kring && h.ring_live && E->ring_owner[h.ring_slot] != rid) return -1;
+    if (g_kring && !h.ring_live && E->ring_owner[h.ring_slot] != -1) return -1;
     for (int si = 0; si < 4; si++)   // review rel1 L: the header's row counts within this engine's buffers
         if (h.tc[si] < 0 || h.tc[si] > (si == 3 ? E->o.maxctx : E->o.maxctx / 2 + 1)) return -1;
     std::vector<SeqPiece> v;
@@ -12727,6 +12777,9 @@ static int seq_load_i(Engine* E, const std::vector<uint8_t>& in, int rid) {
     E->ds_lam = h.ds_lam;
     E->xcone_prev = h.xpend != 0;   // [dsv4-xcall]
     E->xpend_until = h.xpend_until;
+    // [dsv4-conc-p1] 恢复到序列自己的槽位（不跨槽搬环；keep_ring 的环本来就在槽上，这里只是指针选择）
+    E->active_slot_pair = h.ring_slot == 1 ? 1 : 0;
+    if (h.ring_live) E->ring_owner[h.ring_slot] = -1;   // 驻留环已归属这条活跃序列（不再属于 parked id）
     seq_moved(E);
     return E->pos;
 }

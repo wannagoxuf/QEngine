@@ -289,7 +289,7 @@ int trim(Engine* E, int L);
 // prompt-end snapshot still pending); seq_load replaces the engine's sequence with the saved one (returns pos, -1 = not
 // this engine's blob); a continuation of the loaded sequence reads the same bytes it would have read had it never left.
 // seq_bytes = the size seq_save would write now
-size_t seq_bytes(Engine* E, bool park = false);   // park: the bytes of seq_park's blob
+size_t seq_bytes(Engine* E, bool park = false, bool keep_ring = false);   // park: the bytes of seq_park's blob
 size_t seq_save(Engine* E, std::vector<uint8_t>& out);
 int seq_load(Engine* E, const std::vector<uint8_t>& in);   // -4: no VRAM for its rows now (the blob is fine; [kb-dsv4-ctxgrow])
 // [dsv4-rel4-p2] park / unpark: as seq_save / seq_load, but the compressed K/V and index keys stay with the engine (in the
@@ -300,6 +300,14 @@ int seq_load(Engine* E, const std::vector<uint8_t>& in);   // -4: no VRAM for it
 // the counters (activated in place, moved on the device, restored from host, evicted to host, dropped)
 int seq_park(Engine* E, std::vector<uint8_t>& out);
 int seq_unpark(Engine* E, const std::vector<uint8_t>& in, int id);
+// [dsv4-conc-p1] window-ring slots (0/1): two sequences each own one ring (kvw/kvw1 + snapshots + the peers' rings); a
+// pass reads the ring of the sequence's slot via pointer selection (no copy). set_slot_pair binds a fresh sequence
+// (the engine holds none; 0 = done, -1 bad slot / no ring mode, -2 a sequence is held, -3 the slot's ring is resident
+// for a parked id: seq_res_free it first); reset makes slot 0 the default. seq_park_ex(keep_ring = true) parks with the
+// ring left in its slot (the blob has no ring bytes): the unpark returns to that slot by pointer selection alone.
+int set_slot_pair(Engine* E, int slot);
+int slot_pair(Engine* E);
+int seq_park_ex(Engine* E, std::vector<uint8_t>& out, bool keep_ring);
 void seq_res_free(Engine* E, int id);
 size_t seq_res_host(Engine* E, int id);   // host bytes of a parked id (0 while in VRAM)
 bool seq_res_alive(Engine* E, int id);    // false: dropped (or unknown)
