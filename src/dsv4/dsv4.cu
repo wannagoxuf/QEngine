@@ -2892,7 +2892,8 @@ static void hand_off_pp(Engine* E, Card& c, Card& p, int n, int r0, cudaEvent_t 
     cudaError_t e0__ = cudaMemcpyPeerAsync(c.h + o0, c.dev, p.h + o0, p.dev, b0, c.st);
     fprintf(stderr, "[hop] h: %s\n", cudaGetErrorString(e0__));
     cudaError_t e1__ = cudaMemcpyPeerAsync(c.pre + o1, c.dev, p.pre + o1, p.dev, b1, c.st);
-    fprintf(stderr, "[hop] pre: %s\n", cudaGetErrorString(e1__));
+    fprintf(stderr, "[hop] pre: %s | o1=%zu b1=%zu | c.pre=%p(c.dev=%d) p.pre=%p(p.dev=%d) | HC=%d\n",
+            cudaGetErrorString(e1__), o1, b1, (void*)c.pre, c.dev, (void*)p.pre, p.dev, HC);
     cudaError_t e2__ = cudaMemcpyPeerAsync(c.sel + o2, c.dev, p.sel + o2, p.dev, b2, c.st);
     fprintf(stderr, "[hop] sel: %s\n", cudaGetErrorString(e2__));
     fprintf(stderr, "[hop] cand: c.cand=%p c.dev=%d | p.cand=%p p.dev=%d | o3=%zu b3=%zu ldc=%zu\n",
