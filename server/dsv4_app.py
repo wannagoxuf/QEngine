@@ -158,6 +158,7 @@ class Server:
                     continue
             job = active.pop(0)
             err = None
+            self.n_active = len(active) + 1   # [dsv4-nc4-fair] in-service count (this job popped out of active)
             self.st.turn(job)
             try:
                 done = self.turn(job, lambda: bool(active) or not self.q.empty())
@@ -219,6 +220,11 @@ class Server:
                 self.e.set_sampling(sp["temperature"], sp["top_p"], sp["top_k"], sp["min_p"], sp["seed"])
                 self.cur = job
             ch = self.a.prefill_chunk
+            if sched and others() and ch > 0:   # [dsv4-nc4-fair] shrink the chunk by the in-service count:
+                # a 10240-token chunk takes ~2.2 s at 4.7K tok/s and every other stream's decode is frozen
+                # for all of it; splitting it per stream keeps decode slices flowing between chunks
+                n = max(1, getattr(self, "n_active", 1))
+                ch = max(1024, min(ch, (ch + n - 1) // n))
             if sched and others() and ch > 0 and job["reuse"] is None and job.get("cache", True):
                 job["fed"] = self.e.reusable(ids)   # review rel6 H2: the chunks start after what the cache holds
             if sched and others() and ch > 0 and len(ids) - job["fed"] > ch:   # a chunk while others are in service

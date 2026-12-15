@@ -530,7 +530,16 @@ class Dsv4Engine(SteeringMixin):
         from engine import StartRefused
         if len(ids) + 16 > self.max_t:
             raise StartRefused(StartRefused.TOO_LONG)
-        slot = next((i for i in range(len(self.slots)) if i not in self.seqs), None)
+        # [dsv4-nc4-fair] round-robin the first-free-slot pick: the stock policy parks every request on
+        # slot 0 (it is always the first free one after the previous request archives), leaving the rest
+        # of the KV pool cold; rotating the start index spreads conversations over the pool.
+        nslots = len(self.slots)
+        rr = getattr(self, "_slot_rr", 0) % max(1, nslots)
+        slot = next((i for i in range(rr, nslots) if i not in self.seqs), None)
+        if slot is None:
+            slot = next((i for i in range(0, rr) if i not in self.seqs), None)
+        if slot is not None:
+            self._slot_rr = (slot + 1) % max(1, nslots)
         if slot is None:
             raise StartRefused(StartRefused.NO_ROOM)
         self.jid += 1
