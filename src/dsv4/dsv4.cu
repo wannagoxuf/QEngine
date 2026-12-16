@@ -3791,6 +3791,22 @@ Engine* create(const Options& opt) {
             rec(rec, 1, 1);   // [dsv4-nc4] DSpark 关掉后重搜（原 search()）
             take_placement();
         }
+        // [dsv4-lbcut] 2026-12-16 实验：DSV4_CUT=<层> 覆盖切点。NC=2 时这就是唯一一刀；NC>=3 只改 bc[1]，其余切点
+        // 仍由上面的搜索定。放在 DSpark 回退之后、写 cards[k].l0/l1 之前 -> “正常搜索”与“DSpark 关掉重搜”两条路径
+        // 都覆盖到（DSpark 分支里的 take_placement() 之后 bc 会被重搜结果改写，故不能只插在那一处）。
+        // DSpark 开时上限钳到 DS_T0（37：target 层必须留末卡，2716 有 DCHECK）；下限 1（每段至少 1 层）。
+        // env 未设、或 atoi 解析出 <=0 -> 完全走原搜索（best 不动），逐字节等价现状。
+        if (const char* cs = getenv("DSV4_CUT")) {
+            const int hi = o.dspark ? std::min(DS_T0, NL - (NC - 1)) : NL - (NC - 1);
+            const int cv = atoi(cs);
+            if (cv > 0) {
+                bc[1] = std::min(cv, hi);
+                best = eval_cut(bc);
+                logf_("[dsv4-lbcut] DSV4_CUT=%s -> cut points", cs);
+                for (int k = 1; k < NC; k++) logf_(" %d", bc[k]);
+                logf_(" (smallest spare %.2f GB per layer)\n", best / 1e9);
+            } else logf_("[dsv4-lbcut] DSV4_CUT=%s ignored (not > 0)\n", cs);
+        }
         for (int k = 0; k < NC; k++) { E->cards[k].l0 = bc[k]; E->cards[k].l1 = bc[k + 1]; }   // [dsv4-nc4] 原 cards[0..2] 手赋
         for (int k = 0; k < NC; k++) {
             Card& c = E->cards[k];
@@ -8922,6 +8938,15 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
     static const bool pd2 = getenv("DSV4_PD2") != nullptr;
     const bool pd = E->o.pdist && E->asplit && NC >= (pd2 ? 2 : 3);
     static const bool pdchk = getenv("DSV4_PDCHK") != nullptr;   // check: the owner computes all, remote results compared
+    // [dsv4-lbcut] 2026-12-16 实验：pd 摊派偏置。DSV4_LBBIAS=<ms> 给 owner 卡（W.card）在 lb 贪心模型里的 cp 初值
+    // 加一份“本层 non-MoE 负担”（dense/resident/shared/post 的实测均值），DSV4_LBBIAS1=<ms> 给其余卡加“头切 helper
+    // 负担”。单位核实：cp/lk 的元素是毫秒、累计范围是“本次 moe_prefill 调用 = 本层本 chunk”——IlvModel::cost（8532）
+    // 返回 ms/专家，tl = expert_bytes / IlvModel::LBW（8525：25e6 字节每毫秒）也是 ms；lk/cp 是 moe_prefill 的函数局部
+    // （8944 主贪心 / 8991 pfx 二次放置），每层每 chunk 都从 0 重起。故偏置量级 = 每层每 chunk 的毫秒（owner 的
+    // non-MoE 实测 ~61 ms；不是“每层跨 14 个 chunk 的合计”）。env 未设 / atof 解析失败 / 负数 -> 0，逐字节等价现状。
+    // 只作用于 [dsv4-pf-lb] 贪心与 pfx 的二次放置贪心；E_lb_off 的按字节简单摊派分支（8926）不受影响。
+    static const double E_lbbias = getenv("DSV4_LBBIAS") ? std::max(0.0, atof(getenv("DSV4_LBBIAS"))) : 0.0;
+    static const double E_lbbias1 = getenv("DSV4_LBBIAS1") ? std::max(0.0, atof(getenv("DSV4_LBBIAS1"))) : 0.0;
     std::vector<int> asg(order.size(), W.card);
     if (pd && E_lb_off) {
         std::vector<double> ld(NC, 0.0);
@@ -8942,6 +8967,8 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
         // first. The card that computes an expert never changes a sum (the owner adds every expert's rows in `order`),
         // except with [dsv4-pf9-hsum] (helpers' partial sums: the assignment sets the grouping, review pf9 M1)
         std::vector<double> lk(NC, 0.0), cp(NC, 0.0);
+        if (E_lbbias > 0.0) cp[W.card] += E_lbbias;   // [dsv4-lbcut] owner 的 non-MoE 负担计入 lb 模型
+        if (E_lbbias1 > 0.0) for (int k = 0; k < NC; k++) if (k != W.card) cp[k] += E_lbbias1;
         std::vector<char> mov(order.size(), 0);
         for (size_t oi = 0; oi < order.size(); oi++) {
             const int e = order[oi], m = cnt[e];
@@ -8989,6 +9016,8 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
     std::vector<int> pfj(order.size(), -1);   // slot of a prefetched expert computed from it (on card asg)
     if (pfx) {
         std::vector<double> lk(NC, 0.0), cp(NC, 0.0);
+        if (E_lbbias > 0.0) cp[W.card] += E_lbbias;   // [dsv4-lbcut] owner 的 non-MoE 负担计入 lb 模型
+        if (E_lbbias1 > 0.0) for (int k = 0; k < NC; k++) if (k != W.card) cp[k] += E_lbbias1;
         std::vector<int> mv;
         for (size_t oi = 0; oi < order.size(); oi++) {
             const int e = order[oi], m = cnt[e];
