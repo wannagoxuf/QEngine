@@ -8916,7 +8916,11 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
     const int NC = (int)E->cards.size();
     // [dsv4-rel-hostx]: without P2P a remote card's result rows go through a pinned mapped host buffer (D2H by that card,
     // read in place by the owner's scatter-add)
-    const bool pd = E->o.pdist && E->asplit && NC >= 3;
+    // [dsv4-pd2] 2026-12-16 实验：DSV4_PD2=1 把分布式 prefill（pd）放开到 NC=2。依据：配套机制均按 cards>=2 建立——
+    // ovl_init（2930）、pfx arena 计划（3307）、CPU workers（5576）、pfx_on（8588）、xqh（8760）、cpu_l（8774），
+    // pd 分支自身按 cards.size() 循环；仅此门写死 NC>=3（R11 三卡时代遗留）。env 未设时 NC >= (pd2 ? 2 : 3) 与原式等价。
+    static const bool pd2 = getenv("DSV4_PD2") != nullptr;
+    const bool pd = E->o.pdist && E->asplit && NC >= (pd2 ? 2 : 3);
     static const bool pdchk = getenv("DSV4_PDCHK") != nullptr;   // check: the owner computes all, remote results compared
     std::vector<int> asg(order.size(), W.card);
     if (pd && E_lb_off) {
