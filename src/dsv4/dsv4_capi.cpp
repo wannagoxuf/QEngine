@@ -153,7 +153,27 @@ double meminfo_gib(const char* key) {
 }
 // the archive's floor: it gives memory back before the engine's memory guard (DSV4_GUARD_GIB, 8 GiB, freeing up to
 // + 4) drops expert host copies: guard + 4 + max(4 GiB, 3 % of RAM)
+// [dsv4-archfloor] 2026-12-16 主人令：不要因为宿主内存压力丢弃 KV/归档——“归档大一点也可以，不用这么省内存，即使
+// 内存不够，还有 swap 内存可以用”。实测动机：本机 MemTotal 566 GiB -> 原公式地板 = 8 + 4 + max(4, 0.03*566) = 29 GiB，
+// 而宿主 MemAvailable 常态只有 ~49 GiB（Qwen4 容器 282.7 + DSV4 171 + 他人 Vivado 37），上下文 give-back 之后稍有
+// 波动就 LRU 丢归档（实测两条 306175 token 的 agent 请求 0% 命中、全量重算各 ~90s）。故加一个直接覆盖公式的旋钮：
+// DSV4_ARCH_FLOOR_GIB=<GiB>，设了且真的解析出 >=0 就拿它当地板（绕过原公式）；未设 / 解析失败（空串、乱码、负数）
+// -> 原公式，逐字节等价现状。判定用 strtod + endptr 而不是 atof：atof 对乱码也给 0.0，会被误当成“地板 = 0”这个
+// 合法值，从而在打错字时静默变成“永不因压力丢弃”；尾随空白（docker -e / shell 引号容易带进来）则不算解析失败。
+// 只动“归档让路”的这一条地板：arch_pressure() 的 seq_res_trim 先让路、"archive full" 容量丢弃、以及引擎自己的
+// memory guard（dsv4.cu mem_guard()，MemAvailable < DSV4_GUARD_GIB 起丢 resident pool 专家的 host 副本）全部不动。
+// 下限提醒：地板低于 guard 的 hi（= DSV4_GUARD_GIB + 4 = 12）会把让路顺序倒过来——guard 先在 8 GiB 动手丢专家副本
+// （decode 变慢），归档还握着内存不放。原公式的 guard + 4 + ... 正是为了“归档先让路”，故建议 >= 12。
 double arch_floor_gib() {
+    static const double ef = [] {   // [dsv4-archfloor] -1 = 未设或解析失败（走原公式）
+        const char* s = getenv("DSV4_ARCH_FLOOR_GIB");
+        if (!s) return -1.0;
+        char* e = nullptr;
+        const double v = strtod(s, &e);   // strtod 自带跳过前导空白；e == s = 一个数字都没解析出来
+        while (*e == ' ' || *e == '\t') e++;   // 尾随空白不算解析失败（docker -e / shell 引号容易带进来）
+        return (e != s && *e == '\0' && v >= 0.0) ? v : -1.0;
+    }();
+    if (ef >= 0.0) return ef;
     static const double g = getenv("DSV4_GUARD_GIB") ? atof(getenv("DSV4_GUARD_GIB")) : 8.0;
     static const double tot = meminfo_gib("MemTotal");
     return g + 4.0 + std::max(4.0, 0.03 * std::max(0.0, tot));
