@@ -78,9 +78,27 @@ static TensorInfo gm_ti(const GgTensor& t) {   // a GGUF tensor as a checkpoint-
 // the drafter container (dspark.json + dspark.bin): names as the checkpoint's; returns false when absent
 static bool gm_dspark(Engine* E, GmState& G, std::vector<std::pair<std::string, TensorInfo>>* mx) {
     const std::string dir = E->o.dspark_dir;
-    const std::string jp = dir + "/dspark.json", bp = dir + "/dspark.bin";
-    if (!gm_exists(jp) || !gm_exists(bp)) return false;
+    // [dsv4-1214] the drafter container is dspark.{json,bin}, or a tagged dspark-<tag>.{json,bin} pair
+    // (DeepSeek-V4.1-Flash-1214 ships dspark-xs2.*); gg_find_dspark resolves either, false when neither is present
+    std::string jp, bp;
+    if (!gg_find_dspark(dir, &jp, &bp)) return false;
     Json j = Json::parse(rd_file(jp));
+    const Json& ts = j["tensors"];
+    // [dsv4-1214] the draft kernel runs the drafter's routed experts as cb3, converted once from MXFP4; the IQ*
+    // expert formats of 1214's dspark-xs2 have no draft path yet. Detect them and run without the drafter rather
+    // than abort on the byte-count DCHECK below (the main model still loads; only the speculative drafter is off)
+    for (size_t i = 0; i < ts.arr.size(); i++) {
+        const Json& t = ts[i];
+        const std::string& nm = t[0].str;
+        const std::string& dt = t[1].str;
+        if (nm.find(".ffn.experts.") != std::string::npos &&
+            (dt == "IQ2_XXS" || dt == "IQ3_XXS" || dt == "IQ2_S" || dt == "IQ3_S")) {
+            logf_("warning: DSpark drafter %s keeps its experts as %s; the draft kernel converts MXFP4 experts and "
+                  "has no %s path yet, running without the drafter (the model itself is unaffected)\n",
+                  bp.c_str(), dt.c_str(), dt.c_str());
+            return false;
+        }
+    }
     const int fd = open(bp.c_str(), O_RDONLY);
     DCHECK(fd >= 0, "open %s: %s", bp.c_str(), strerror(errno));
     struct stat sb;
@@ -90,7 +108,6 @@ static bool gm_dspark(Engine* E, GmState& G, std::vector<std::pair<std::string, 
     DCHECK(m != MAP_FAILED, "mmap %s", bp.c_str());
     close(fd);
     G.dsp = (const uint8_t*)m;
-    const Json& ts = j["tensors"];
     for (size_t i = 0; i < ts.arr.size(); i++) {
         const Json& t = ts[i];
         TensorInfo ti;
@@ -320,7 +337,9 @@ static void gm_prepare(Engine* E) {
         o.dspark_dir = d.substr(0, d.rfind('/')) + "/dspark";
     }
     struct stat dsb;
-    if (stat((o.dspark_dir + "/dspark.bin").c_str(), &dsb) == 0) h = gm_fnv(h, &dsb.st_size, sizeof dsb.st_size);
+    std::string dsp_jp, dsp_bp;   // [dsv4-1214] the drafter container may be tagged (dspark-xs2.*)
+    if (gg_find_dspark(o.dspark_dir, &dsp_jp, &dsp_bp) && stat(dsp_bp.c_str(), &dsb) == 0)
+        h = gm_fnv(h, &dsb.st_size, sizeof dsb.st_size);
     if (o.cache_dir.empty()) {
         const char* x = getenv("XDG_CACHE_HOME");
         const char* hm = getenv("HOME");
