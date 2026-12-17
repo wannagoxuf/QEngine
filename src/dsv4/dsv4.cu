@@ -2601,6 +2601,33 @@ static void load_dspark(Engine* E) {
             }
             continue;
         }
+        if (E->o.dspark_iq) {   // [dsv4-1214] native IQ drafter (1214's dspark-xs2 ships IQ2_XXS): the experts are
+            const XFmt xf = (XFmt)E->o.dspark_iq;   // interleaved GGUF rows; gg_repack — the very de-interleave the main
+            const size_t XBI = expert_bytes(xf);     // model's GGUF experts use — makes the planar layout k_moe_gq2 reads
+            const size_t nb = (size_t)DS_NE * XBI;
+            std::vector<uint8_t> hbuf(nb);   // host: gg_repack writes host memory, one H2D after the whole stage
+            for (int e = 0; e < DS_NE; e++) {
+                const std::string px = f + "experts." + std::to_string(e) + ".";
+                uint8_t* dst = hbuf.data() + (size_t)e * XBI;
+                MatView mv[3];
+                expert_views(xf, dst, mv);
+                const char* wn[3] = {"w1", "w3", "w2"};
+                const int Nm[3] = {INTER, INTER, D}, Km[3] = {D, D, INTER};
+                for (int m = 0; m < 3; m++) {
+                    const TensorInfo& raw = st.get(px + wn[m] + ".weight");
+                    DCHECK(raw.nbytes == (size_t)Nm[m] * (Km[m] / 256) * (gg_cbytes(mat_fmt(xf, m)) + 2),
+                           "dspark IQ expert %s%s: %zu bytes", px.c_str(), wn[m], raw.nbytes);
+                    gg_repack(mat_fmt(xf, m), (const uint8_t*)raw.data, Nm[m], Km[m], (uint8_t*)mv[m].q);
+                }
+            }
+            W.xslots = (uint8_t*)dmalloc(nb);
+            DCK(cudaMemcpy(W.xslots, hbuf.data(), nb, cudaMemcpyHostToDevice));
+            if (!c.d_dq8) {   // int8 activation scratch (the dp4a draft path), as the cb3 dmoe8 path allocates
+                c.d_dq8 = (int8_t*)dmalloc((size_t)MAXR * (D + TOPK * INTER));
+                c.d_dq8s = (float*)dmalloc((size_t)MAXR * (D + TOPK * INTER) / 32 * 4);
+            }
+            continue;
+        }
         W.xslots = (uint8_t*)dmalloc((size_t)DS_NE * XB);
         for (int e = 0; e < DS_NE; e++) {
             std::string px = f + "experts." + std::to_string(e) + ".";
@@ -11850,7 +11877,20 @@ static void moe_draft(Engine* E, Card& c, Layer& W, int R) {
         g_drids[48 * k + 47] = 1;
     }
     const size_t XB = expert_bytes(XF_FP4);
-    if (W.xcb3 && c.d_dq8) {   // R22 [dsv4-r22-dmoe8]: x int8 per 32 straight from c.x (no FP8 rounding first)
+    if (E->o.dspark_iq) {   // [dsv4-1214] native IQ2_XXS drafter: the main model's GGUF expert kernel (gg_moe_launch_q2
+        const XFmt xf = (XFmt)E->o.dspark_iq;   // over k_moe_gq2) on c.d_gg, int8 activations per 32 — no dequant-requant,
+        const size_t XBI = expert_bytes(xf);     // the same numerics the main model's own IQ experts run with
+        int8_t* hq = c.d_dq8 + (size_t)MAXR * D;
+        float* hs = c.d_dq8s + (size_t)MAXR * D / 32;
+        gg_q8x_launch(c.x, R * D, c.d_dq8, c.d_dq8s, st);   // gate/up input -> int8 per 32
+        gg_moe_launch_q2<4, 1>(0, mat_fmt(xf, 0), c.d_dq8, c.d_dq8s, rids, W.d_slot, W.xslots, 0, XBI, (uint8_t)xf,
+                               c.d_gg, c.d_gu, R, st);
+        k_moe_glu<<<cdiv((size_t)R * TOPK * INTER, 256), 256, 0, st>>>(c.d_gu, rw, rids, W.d_slot, R, c.d_hh, nullptr);
+        gg_q8x_launch(c.d_hh, R * TOPK * INTER, hq, hs, st);   // down input -> int8 per 32
+        DCK(cudaMemsetAsync(c.d_yx, 0, (size_t)R * TOPK * D * 4, st));   // zero the padding rows (k>=3, sl<0 returns)
+        gg_moe_launch_q2<4, 1>(1, mat_fmt(xf, 2), hq, hs, rids, W.d_slot, W.xslots, 0, XBI, (uint8_t)xf, c.d_gg, c.d_yx,
+                               R, st);
+    } else if (W.xcb3 && c.d_dq8) {   // R22 [dsv4-r22-dmoe8]: x int8 per 32 straight from c.x (no FP8 rounding first)
         const size_t XB3 = expert_bytes(XF_CB3);
         int8_t* hq = c.d_dq8 + (size_t)MAXR * D;
         float* hs = c.d_dq8s + (size_t)MAXR * D / 32;
