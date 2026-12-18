@@ -222,7 +222,35 @@ struct Layer {
     } ash[NCMAX];   // [dsv4-nc4] 每卡一份 attention 分片（原写死 3 → 4 卡越界写）
 };
 constexpr int ARING = 256;                    // >= WIN + MAXR
-constexpr int X1W = (QLR + HD / 2 + ITOPK + HD / 2 + IDIM / 2 + 2) / 3, X2W = 3 * OLR / 3, X3W = 1728 / 3;   // LL12 words per row
+constexpr int X1W = (QLR + HD / 2 + ITOPK + HD / 2 + IDIM / 2 + 2) / 3;   // LL12 words per row (X1 is NC-independent)
+// [dsv4-nc2fix] X2W / X3W used to be constexpr 3*OLR/3 and 1728/3 -- the NC=3 owner's share hardcoded as if it
+// were universal. NC=2's shares are wider (wo_b 2560 rows > 1728; wo_a 4 groups = 4096 columns > 3*OLR), so the
+// LL12 row sizes are derived from the share generator's formulas (the "[dsv4-nc4] shares by NC" block in
+// load_weights): one source of truth, every NC gets buffers that fit its widest share. NC=3 reproduces the old
+// constants exactly (its max share IS 1728 / 3 groups), NC=4 shrinks (max share 1280 / 2 groups).
+constexpr int att_max_rows(int NC) {   // max_i NNr[i]: D split in 32-row blocks, the remainder to i == 1
+    const int u = D / 32, ub = u / NC, ur = u % NC;
+    int m = 0;
+    for (int i = 0; i < NC; i++) { const int r = (ub + (i >= 1 && i <= ur ? 1 : 0)) * 32; m = m > r ? m : r; }
+    return m;
+}
+constexpr int att_max_groups(int NC) {   // max_i NGr[i]: owner takes floor(OG/NC), the rest split what is left
+    const int og0 = OG / NC, rest = NC > 1 ? OG - og0 : OG, qg = NC > 1 ? rest / (NC - 1) : OG, rg = NC > 1 ? rest % (NC - 1) : 0;
+    int m = 0;
+    for (int i = 0; i < NC; i++) { const int g = i == 0 ? og0 : qg + (i - 1 < rg ? 1 : 0); m = m > g ? m : g; }
+    return m;
+}
+constexpr int ll_u4(int words) { return (words + 2) / 3; }   // XSeg::wpr (dsv4_kernels.cuh)
+constexpr int ysl_ld_of(int NC) { return att_max_rows(NC); }        // d_ysl row stride, floats
+constexpr int x3w_of(int NC) { return ll_u4(att_max_rows(NC)); }    // rx3 slot, uint4 per row
+constexpr int x2w_of(int NC) {   // rx2 slot, uint4 per row: the wider of the fp32 and int8+scales X2 segments
+    const int c = att_max_groups(NC) * OLR, a = ll_u4(c), b = ll_u4(c / 4 + c / 32);
+    return a > b ? a : b;
+}
+// [dsv4-nc2fix] compile-time proof of the non-regression: NC=3 keeps the historical constants bit for bit
+static_assert(ysl_ld_of(3) == 1728 && x3w_of(3) == 576 && x2w_of(3) == 1024, "NC=3 LL12 sizing must not change");
+static_assert(ysl_ld_of(2) == 2560 && x3w_of(2) == 854 && x2w_of(2) == 1366, "NC=2 LL12 sizing (the fix)");
+static_assert(ysl_ld_of(4) == 1280 && x3w_of(4) == 427 && x2w_of(4) == 683, "NC=4 LL12 sizing (shrinks, safe)");
 
 struct SrcCache {
     bf16* ckv = nullptr;   // [cap][512]   the active sequence's rows (a view into the pool at its base page)
@@ -366,7 +394,7 @@ struct Card {
     std::vector<cudaEvent_t> ev_ab;   // (owb: owner [3 b + 1] = its o2 pulls of block b) v2 per sub-block b: [3 b] o2 rows ready, [3 b + 1] pulls done, [3 b + 2] wo_b rows ready
     cudaStream_t ass = nullptr;       // v2: the exchange stream (o2 pulls; the owner's ao pulls)
     long sel_tag = -1;
-    float* d_ysl = nullptr;                      // R8: this card's wo_b rows [MAXR][1728] before the push to the owner
+    float* d_ysl = nullptr;                      // R8: this card's wo_b rows [MAXR][ysl_ld_of(NC)] before the push to the owner ([dsv4-nc2fix]: was [MAXR][1728])
     int* h_upd = nullptr;                        // pinned ring of table values for device updates
     unsigned upd_i = 0;
     uint8_t* stage[NST] = {};
@@ -3648,13 +3676,19 @@ Engine* create(const Options& opt) {
         c.d_ycold = (float*)dmalloc((size_t)MAXR * D * 4);
         if (E->asplit) {
             g_mtag = 9;
+            // [dsv4-nc2fix] LL12 row sizes per NC (helpers at the X1W definition): NC=3 reproduces the old
+            // X2W=1024 / X3W=576 / 1728 exactly, NC=2 grows, NC=4 shrinks
+            const int x2w = x2w_of(NC), x3w = x3w_of(NC), ysl_ld = ysl_ld_of(NC);
             c.rx1 = (uint4*)xalloc(E, (size_t)MAXR * X1W * 16);
-            c.rx2 = (uint4*)xalloc(E, (size_t)NC * MAXR * X2W * 16);
-            c.rx3 = (uint4*)xalloc(E, (size_t)NC * MAXR * X3W * 16);
+            c.rx2 = (uint4*)xalloc(E, (size_t)NC * MAXR * x2w * 16);
+            c.rx3 = (uint4*)xalloc(E, (size_t)NC * MAXR * x3w * 16);
             xzero(E, c.rx1, (size_t)MAXR * X1W * 16);
-            xzero(E, c.rx2, (size_t)NC * MAXR * X2W * 16);
-            xzero(E, c.rx3, (size_t)NC * MAXR * X3W * 16);
-            c.d_ysl = (float*)dmalloc((size_t)MAXR * 1728 * 4);
+            xzero(E, c.rx2, (size_t)NC * MAXR * x2w * 16);
+            xzero(E, c.rx3, (size_t)NC * MAXR * x3w * 16);
+            c.d_ysl = (float*)dmalloc((size_t)MAXR * ysl_ld * 4);
+            if (k == 0)   // [dsv4-nc2fix] the derived sizing, logged once per engine: any output change on
+                logf_("attention split LL12 sizing: NC=%d ysl_ld=%d X2W=%d X3W=%d (rx2 %.0f KB, rx3 %.0f KB per card)\n",
+                      NC, ysl_ld, x2w, x3w, (double)NC * MAXR * x2w * 16 / 1024, (double)NC * MAXR * x3w * 16 / 1024);   // another NC is attributable to it at once
             c.rxh = (uint4*)xalloc(E, (size_t)7008 * 16);   // (20480 + 4 + 512 + 2) / 3 words
             c.rxc = (uint4*)xalloc(E, (size_t)((o.maxctx / CAND_BS + 1 + 3) / 4 + 3) / 3 * 16 + 64);
             c.rxx = (uint4*)xalloc(E, (size_t)((D + 2) / 3) * 16);
@@ -3726,7 +3760,7 @@ Engine* create(const Options& opt) {
             }
             m.d_shg = (float*)dmalloc(R8 * 3 * INTER * 4);
             m.d_shy = (float*)dmalloc(R8 * D * 4);
-            if (c.d_ysl) m.d_ysl = (float*)dmalloc(R8 * 1728 * 4);
+            if (c.d_ysl) m.d_ysl = (float*)dmalloc(R8 * ysl_ld_of(NC) * 4);   // [dsv4-nc2fix] same sizing as c.d_ysl
             m.d_elg = (float*)dmalloc(NE * PRED_ROWS * 4);
             m.d_epid = (int*)dmalloc(64 * 4);
             m.d_epw = (float*)dmalloc(64 * 4);
@@ -7527,6 +7561,8 @@ static void attn_share(Engine* E, Card& k, int ki, const Layer& W, int l, int s,
     const Layer::AShare& A = W.ash[ki];
     cudaStream_t st = k.st;
     const int NC = (int)E->cards.size();   // [dsv4-nc4]
+    const int x2w = x2w_of(NC), x3w = x3w_of(NC), ysl_ld = ysl_ld_of(NC);   // [dsv4-nc2fix] LL12 row sizes per NC
+    DCHECK(A.nn <= ysl_ld && A.ng * OLR <= x2w * 3, "attention share wider than its LL12 buffers (NC %d)", NC);
     const int SQ = 512;
     float* q = (float*)k.phase;
     float* o = q + (size_t)SQ * NH * HD;
@@ -7558,7 +7594,7 @@ static void attn_share(Engine* E, Card& k, int ki, const Layer& W, int l, int s,
         uint4* dst[NCMAX - 1] = {};   // [dsv4-nc4]
         int nd = 0;
         for (int j = 0; j < NC; j++)
-            if (j != ki) dst[nd++] = E->cards[j].rx2 + (size_t)ki * MAXR * X2W;
+            if (j != ki) dst[nd++] = E->cards[j].rx2 + (size_t)ki * MAXR * x2w;   // [dsv4-nc2fix]
         if (x2q_on(E, W, n)) {   // [dsv4-dec2-x2q]: my columns as wo_b's int8 input (k_q8r's values), sent int8 + scales
             int8_t* q = k.d_di8 + (size_t)A.g0 * OLR;
             float* qs = k.d_di8s + (size_t)A.g0 * OLR / 32;
@@ -7593,26 +7629,27 @@ static void attn_share(Engine* E, Card& k, int ki, const Layer& W, int l, int s,
             if (nj > 2) t2 = xseg({{o2 + (size_t)W.ash[js[2]].g0 * OLR, OG * OLR, W.ash[js[2]].ng * OLR, 0, -1}});
         }
         if (nj == 1)   // [dsv4-nc2] 单对端：xpull2 的两 peer 假设不成立
-            xpull(k, t0, n, k.rx2 + (size_t)js[0] * MAXR * X2W, tag + 1);
+            xpull(k, t0, n, k.rx2 + (size_t)js[0] * MAXR * x2w, tag + 1);
         else
-            xpull2(k, t0, k.rx2 + (size_t)js[0] * MAXR * X2W, t1, k.rx2 + (size_t)js[1] * MAXR * X2W, n, tag + 1,
-                   nj > 2 ? &t2 : nullptr, nj > 2 ? k.rx2 + (size_t)js[2] * MAXR * X2W : nullptr);
+            xpull2(k, t0, k.rx2 + (size_t)js[0] * MAXR * x2w, t1, k.rx2 + (size_t)js[1] * MAXR * x2w, n, tag + 1,
+                   nj > 2 ? &t2 : nullptr, nj > 2 ? k.rx2 + (size_t)js[2] * MAXR * x2w : nullptr);
     }
     const bool own = ki == W.card;
     float* y = own ? k.ao + A.n0 : k.d_ysl;
     if (x2q)   // the whole int8 input is in place: the GEMV without its k_q8r (same values)
-        i8_linear(st, (const int8_t*)A.wo_b.w, A.wo_b.sq, A.wo_b.N, A.wo_b.K, 0, nullptr, 0, n, y, own ? D : 1728, k.d_di8,
+        i8_linear(st, (const int8_t*)A.wo_b.w, A.wo_b.sq, A.wo_b.N, A.wo_b.K, 0, nullptr, 0, n, y, own ? D : ysl_ld, k.d_di8,
                   k.d_di8s, (size_t)MAXR * NH * HD, true);
     else
-    linq(k, A.wo_b, o2, OG * OLR, n, y, own ? D : 1728);
-    if (!own)   // X3: my wo_b rows to the owner
-        xpush(k, xseg({{k.d_ysl, 1728, A.nn, 0, -1}}), n, E->cards[W.card].rx3 + (size_t)ki * MAXR * X3W, nullptr, tag + 2);
+    linq(k, A.wo_b, o2, OG * OLR, n, y, own ? D : ysl_ld);
+    if (!own)   // X3: my wo_b rows to the owner ([dsv4-nc2fix] one stride for the GEMV ldy, the xseg ld and the slot)
+        xpush(k, xseg({{k.d_ysl, ysl_ld, A.nn, 0, -1}}), n, E->cards[W.card].rx3 + (size_t)ki * MAXR * x3w, nullptr, tag + 2);
 }
 static bool E_astage_off = getenv("DSV4_NOASTAGE") != nullptr;   // R9: old order (each card's whole share in turn)
 static void attn_split(Engine* E, Card& c, const Layer& W, int l, int s, int n, int nsel, int kind) {
     const unsigned tag = (E->xseq * 64u + (unsigned)l) * 8u + 1u;   // X1..X3 = + 0..2; R9 X4 / X5 = + 3 / + 4
     const int NC = (int)E->cards.size();   // [dsv4-nc4]
     const int oi = W.card;
+    const int x3w = x3w_of(NC);   // [dsv4-nc2fix] rx3 slot stride, uint4 per row
     // X1 from the owner: qr [n][1280] fp32, window rows [n][512] bf16 (= 256 u32), selection [n][512] when used
     void* q1 = qrb_on() ? (void*)c.qrb : (void*)c.qr;
     const int qw1 = qrb_on() ? QLR / 2 : QLR;
@@ -7670,12 +7707,12 @@ static void attn_split(Engine* E, Card& c, const Layer& W, int l, int s, int n, 
         const Layer::AShare &B1 = W.ash[nj > 1 ? js[1] : js[0]];   // [dsv4-nc2] nj==1 时占位（u1 不构造）
         XSeg u0 = xseg({{c.ao + B0.n0, D, B0.nn, 0, -1}}), u1{}, u2{};
         if (nj == 1) {   // [dsv4-nc2] 单对端：单 pull
-            xpull(c, u0, n, c.rx3 + (size_t)js[0] * MAXR * X3W, tag + 2);
+            xpull(c, u0, n, c.rx3 + (size_t)js[0] * MAXR * x3w, tag + 2);
         } else {
             u1 = xseg({{c.ao + B1.n0, D, B1.nn, 0, -1}});
             if (nj > 2) u2 = xseg({{c.ao + W.ash[js[2]].n0, D, W.ash[js[2]].nn, 0, -1}});
-            xpull2(c, u0, c.rx3 + (size_t)js[0] * MAXR * X3W, u1, c.rx3 + (size_t)js[1] * MAXR * X3W, n, tag + 2,
-                   nj > 2 ? &u2 : nullptr, nj > 2 ? c.rx3 + (size_t)js[2] * MAXR * X3W : nullptr);
+            xpull2(c, u0, c.rx3 + (size_t)js[0] * MAXR * x3w, u1, c.rx3 + (size_t)js[1] * MAXR * x3w, n, tag + 2,
+                   nj > 2 ? &u2 : nullptr, nj > 2 ? c.rx3 + (size_t)js[2] * MAXR * x3w : nullptr);
         }
     }
 }
