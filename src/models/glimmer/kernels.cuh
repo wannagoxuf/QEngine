@@ -171,6 +171,82 @@ __global__ void k_qknorm(bf16* __restrict__ q, const bf16* __restrict__ qw, int 
     }
 }
 
+// ---------------------------------------------------------------- batch decode attention (GQA, one row per slot)
+
+// One block (256 threads) per (q head, slot): scores over that slot's KV rows [lo, n) with a
+// block-reduced dot, online softmax, threads 0..31 accumulate the 128 output dims. q [rows][qstride]
+// (row = slot, q of head h at row*qstride + h*128); K/V [slots][cap][NKV*128] (per-slot regions,
+// stride cap*NKV*128); npos/los [slots]. out [slots][NH][128].
+template <bool SLIDING>
+__global__ void k_attn_dec_slot(const bf16* __restrict__ q, const bf16* __restrict__ K, const bf16* __restrict__ V,
+                                bf16* __restrict__ out, const int* __restrict__ npos, const int* __restrict__ los,
+                                int cap, int qstride, float kq_scale) {
+    const int head = blockIdx.x;
+    const int slot = blockIdx.y;
+    constexpr int NH_ = 32, NKV_ = 2, RATIO = NH_ / NKV_;
+    const int kvh = head / RATIO;
+    const int tid = threadIdx.x;
+    const int n = npos[slot];
+    const int lo = SLIDING ? los[slot] : 0;
+    const bf16* qh = q + (size_t)slot * qstride + head * 128;
+    const bf16* Ks = K + (size_t)slot * cap * (NKV_ * 128);
+    const bf16* Vs = V + (size_t)slot * cap * (NKV_ * 128);
+    float o0 = 0.f, o1 = 0.f, o2 = 0.f, o3 = 0.f;
+    float m_i = -1e30f, l_i = 0.f;
+    __shared__ float sred[8];
+    for (int r = lo; r < n; r++) {
+        const bf16* kr = Ks + (size_t)r * (NKV_ * 128) + kvh * 128;
+        float s = 0.f;
+        if (tid < 128) s = bf2f(qh[tid]) * bf2f(kr[tid]);
+        for (int off = 16; off > 0; off >>= 1) s += __shfl_down_sync(0xffffffffu, s, off);
+        if ((tid & 31) == 0) sred[tid >> 5] = s;
+        __syncthreads();
+        s = sred[0] + sred[1] + sred[2] + sred[3] + sred[4] + sred[5] + sred[6] + sred[7];
+        __syncthreads();
+        const float m_new = fmaxf(m_i, s * kq_scale);
+        const float sc = __expf(m_i - m_new);
+        const float p = __expf(s * kq_scale - m_new);
+        l_i = l_i * sc + p;
+        m_i = m_new;
+        if (tid < 32) {
+            const bf16* vr = Vs + (size_t)r * (NKV_ * 128) + kvh * 128 + tid * 4;
+            o0 = o0 * sc + p * bf2f(vr[0]);
+            o1 = o1 * sc + p * bf2f(vr[1]);
+            o2 = o2 * sc + p * bf2f(vr[2]);
+            o3 = o3 * sc + p * bf2f(vr[3]);
+        }
+    }
+    if (tid < 32) {
+        const float inv = 1.0f / l_i;
+        bf16* orow = out + ((size_t)slot * NH_ + head) * 128 + tid * 4;
+        orow[0] = f2bf(o0 * inv);
+        orow[1] = f2bf(o1 * inv);
+        orow[2] = f2bf(o2 * inv);
+        orow[3] = f2bf(o3 * inv);
+    }
+}
+
+// batch KV write: row r writes its k/v into slot slot_dev[r]'s region at position pos[r].
+// kvk/kvv are the layer's region bases (slot stride = cap*256). grid (m,), 128 threads.
+__global__ void k_kv_write_slot(const bf16* __restrict__ proj, bf16* __restrict__ kvk, bf16* __restrict__ kvv,
+                                const int* __restrict__ slot_dev, int qd, int stride,
+                                const int* __restrict__ pos, int cap) {
+    const int row = blockIdx.x;
+    const int p = pos[row];
+    const int slot = slot_dev[row];
+    if (p >= cap) return;
+    const bf16* src = proj + (size_t)row * stride + qd;
+    bf16* dk = kvk + ((size_t)slot * cap + p) * 256;
+    bf16* dv = kvv + ((size_t)slot * cap + p) * 256;
+    for (int i = threadIdx.x; i < 256; i += blockDim.x) {
+        dk[i] = src[i];
+        dv[i] = src[256 + i];
+    }
+}
+
+// batch rope: row r uses pos[r] (already per-row). Same as k_rope_strided but reads pos per row.
+// (k_rope_strided already indexes pos[row], so it works for batch rows as-is.)
+
 // ---------------------------------------------------------------- decode attention (GQA, one row)
 
 // One block (256 threads) per q head: scores over KV rows [lo, n) with a block-reduced dot (like
@@ -275,9 +351,13 @@ __global__ void k_attn_pf(const bf16* __restrict__ Q, const bf16* __restrict__ K
 // y[n] = sum_k W[n][k] * x[k], W Q4_K [N][K] (K multiple of 256), x bf16 [K], y fp32 [N].
 // One block (256 threads = 8 warps) per output row; warp w covers Q4_K blocks w, w+8, ...
 // Each lane dequantizes 8 values of a block and FMAs against x. Multi-row: R rows of x at once.
-template <int R>
-__global__ void k_gemv_q4k(const uint8_t* __restrict__ W, const bf16* __restrict__ x, float* __restrict__ y,
-                           int N, int K) {
+// OUT = float (default) or bf16: the accumulated row is stored as OUT (bf16 rounds at store).
+// xrows: valid rows in x / y (r < xrows); rows >= xrows are neither read nor written (0 = R).
+template <int R, typename OUT = float>
+__global__ void k_gemv_q4k(const uint8_t* __restrict__ W, const bf16* __restrict__ x, OUT* __restrict__ y,
+                           int N, int K, int ldy = 0, int xrows = 0) {
+    if (ldy == 0) ldy = N;   // output row stride (0 = packed [R][N])
+    if (xrows == 0) xrows = R;
     const int row = blockIdx.x;
     const int nblk = K / 256;
     const int warp = threadIdx.y, lane = threadIdx.x;
@@ -294,6 +374,7 @@ __global__ void k_gemv_q4k(const uint8_t* __restrict__ W, const bf16* __restrict
         const bf16* xhi = xlo + 32;
 #pragma unroll
         for (int r = 0; r < R; r++) {
+            if (r >= xrows) break;
             const bf16* xr = xlo + (long long)r * K;
             const bf16* xrh = xhi + (long long)r * K;
 #pragma unroll
@@ -315,10 +396,12 @@ __global__ void k_gemv_q4k(const uint8_t* __restrict__ W, const bf16* __restrict
     if (threadIdx.x == 0 && warp == 0) {
 #pragma unroll
         for (int r = 0; r < R; r++) {
+            if (r >= xrows) break;
             float s = 0.f;
 #pragma unroll
             for (int w = 0; w < 8; w++) s += sh[w][r];
-            y[(long long)r * N + row] = s;
+            if constexpr (std::is_same<OUT, bf16>::value) y[(long long)r * ldy + row] = f2bf(s);
+            else y[(long long)r * ldy + row] = s;
         }
     }
 }

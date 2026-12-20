@@ -166,9 +166,16 @@ struct Engine::Impl {
     bf16* out_norm = nullptr;      // [H]
     LayerW layers[NL];
 
-    // KV cache: per layer K and V [cap][KV_ROW] bf16, rows = absolute positions
-    bf16* kv = nullptr;  // [NL][2][cap][KV_ROW]
+    // KV cache: per layer, per K/V, per slot: [NL][2][slots][cap][KV_ROW] bf16, rows = absolute
+    // positions. slots = concurrent sequences (1 = the original single-sequence engine)
+    bf16* kv = nullptr;
     int cap = 0;
+    int slots = 1;
+
+    // helper: pointer to slot's K (is_v=0) or V (is_v=1) region of layer l
+    bf16* kv_region(int l, int is_v, int slot) const {
+        return kv + ((size_t)l * 2 + is_v) * (size_t)slots * cap * KV_ROW + (size_t)slot * cap * KV_ROW;
+    }
 
     // scratch
     bf16 *resid = nullptr, *xn = nullptr, *cur = nullptr;
@@ -183,6 +190,14 @@ struct Engine::Impl {
     float* logits = nullptr;   // [VOCAB]
     int* pos_dev = nullptr;    // [chunk] absolute positions of the current chunk
     int* tok_dev = nullptr;    // [chunk]
+    int* slot_dev = nullptr;   // [chunk] slot id per row
+    float* logits_batch = nullptr;  // [slots][VOCAB] batch head outputs
+    int* slot_pos = nullptr;        // [slots] current position per slot (host side)
+    int* slot_active = nullptr;     // [slots] 1 if the slot has a sequence
+    int* last_tok = nullptr;        // [slots] last generated token per slot (host side)
+    int* npos_dev = nullptr;        // [slots] valid KV rows per slot (device)
+    int* los_dev = nullptr;         // [slots] first visible KV row per slot (device)
+    std::vector<int> npos_h, los_h;
 
     // sampling state
     float temp = 0.f, top_p = 1.f, min_p = 0.f;
@@ -297,8 +312,9 @@ struct Engine::Impl {
             }
             LayerW& L = layers[l];
             const bool local = (l % GLOBAL_EVERY) != GLOBAL_EVERY - 1;  // l % 4 != 3 -> sliding RoPE layer
-            bf16* kvk = kv + (size_t)l * 2 * (size_t)cap * KV_ROW;
-            bf16* kvv = kvk + (size_t)cap * KV_ROW;
+            // KV region bases (slot stride = cap*KV_ROW); k_kv_write_slot indexes by slot_dev per row
+            bf16* kvk = kv + (size_t)l * 2 * slots * cap * KV_ROW;
+            bf16* kvv = kvk + (size_t)slots * cap * KV_ROW;
             // pre-attn norm
             k_rmsnorm<true><<<m, 256>>>(xn, L.attn_norm, cur, H, EPS);
             if (l == 0 && getenv("GLIMMER_DUMP_CUR")) {
@@ -351,7 +367,7 @@ struct Engine::Impl {
                 k_rope_strided<<<dim3(QD / 128 + 2, m), 64>>>(proj, pos_dev, QD / 128, 2, PSTRIDE, ROPE_THETA);
             if (trace && m == 1) { CU(cudaDeviceSynchronize()); printf("  l%d rope\n", l), fflush(stdout); }
             // KV rows at absolute positions
-            k_kv_write<<<m, 128>>>(proj, kvk, kvv, QD, PSTRIDE, pos_dev, cap);
+            k_kv_write_slot<<<m, 128>>>(proj, kvk, kvv, slot_dev, QD, PSTRIDE, pos_dev, cap);
             if (trace && m == 1) { CU(cudaDeviceSynchronize()); printf("  l%d kvw\n", l), fflush(stdout); }
             if (l == 0 && getenv("GLIMMER_DUMP_KV")) {
                 static FILE* kf = nullptr;
@@ -509,6 +525,79 @@ struct Engine::Impl {
         k_rmsnorm<true><<<m, 256>>>(resid, out_norm, xn, H, EPS);  // final norm
     }
 
+    // ---------------------------------------------------------------- batch decode forward
+    // m rows, row r belongs to slot_dev[r] at position pos_dev[r] (caller-prepared). GEMV <8> writes
+    // the interleaved q/k/v layout directly; attention is per-slot (k_attn_dec_slot). Leaves the
+    // final normed hidden in xn [m][H]; the caller runs the batch head + sampling.
+    void forward_batch(int m) {
+        const float kq_scale = 1.0f / sqrtf((float)HD);
+        CU(cudaMemcpy(resid, emb_rows, (size_t)m * H * 2, cudaMemcpyDeviceToDevice));
+        k_rmsnorm<false><<<m, 256>>>(resid, nullptr, xn, H, EPS);  // embd norm: weightless
+        CU(cudaMemcpy(resid, xn, (size_t)m * H * 2, cudaMemcpyDeviceToDevice));
+        // per-slot attention extents
+        for (int s = 0; s < slots; s++) {
+            npos_h[s] = slot_pos[s] + 1;
+            los_h[s] = std::max(0, npos_h[s] - WIN);
+        }
+        CU(cudaMemcpy(npos_dev, npos_h.data(), slots * 4, cudaMemcpyHostToDevice));
+        CU(cudaMemcpy(los_dev, los_h.data(), slots * 4, cudaMemcpyHostToDevice));
+        for (int l = 0; l < NL; l++) {
+            LayerW& L = layers[l];
+            const bool local = (l % GLOBAL_EVERY) != GLOBAL_EVERY - 1;
+            bf16* kvk = kv + (size_t)l * 2 * slots * cap * KV_ROW;
+            bf16* kvv = kvk + (size_t)slots * cap * KV_ROW;  // V region of layer l
+            k_rmsnorm<true><<<m, 256>>>(xn, L.attn_norm, cur, H, EPS);
+            // qkv: GEMV <8> straight into the packed proj [m][PSTRIDE]
+            k_gemv_q4k<8, bf16><<<QD, dim3(32, 8)>>>(L.q, cur, proj, QD, H, PSTRIDE, m);
+            k_gemv_q4k<8, bf16><<<KD, dim3(32, 8)>>>(L.k, cur, proj + QD, KD, H, PSTRIDE, m);
+            k_gemv_q4k<8, bf16><<<KD, dim3(32, 8)>>>(L.v, cur, proj + QD + KD, KD, H, PSTRIDE, m);
+            k_qknorm_strided<<<dim3(QD / 128 + 2, m), 32>>>(proj, L.q_norm, QD / 128, L.k_norm, 2, PSTRIDE, EPS);
+            if (local)
+                k_rope_strided<<<dim3(QD / 128 + 2, m), 64>>>(proj, pos_dev, QD / 128, 2, PSTRIDE, ROPE_THETA);
+            k_kv_write_slot<<<m, 128>>>(proj, kvk, kvv, slot_dev, QD, PSTRIDE, pos_dev, cap);
+            // attention per-slot -> act [m][QD]
+            if (local)
+                k_attn_dec_slot<true><<<dim3(NH, m), 256>>>(proj, kvk, kvv, act, npos_dev, los_dev, cap, PSTRIDE,
+                                                            kq_scale);
+            else
+                k_attn_dec_slot<false><<<dim3(NH, m), 256>>>(proj, kvk, kvv, act, npos_dev, los_dev, cap, PSTRIDE,
+                                                             kq_scale);
+            // gate: sigmoid(cur @ Wgate^T) * attn_out
+            k_gemv_q4k<8, bf16><<<QD, dim3(32, 8)>>>(L.gate, cur, (bf16*)tmpf, QD, H, QD, m);
+            k_sigmoid_mul_pack<<<(m * QD + 255) / 256, 256>>>(tmpf, act, gated, m * QD);
+            // o_proj -> oproj [m][H]
+            k_gemv_q4k<8, bf16><<<H, dim3(32, 8)>>>(L.o, gated, oproj, H, QD, H, m);
+            // post-attn norm + residual
+            k_rmsnorm<true><<<m, 256>>>(oproj, L.post_attn, xn, H, POST_EPS);
+            k_add_resid<<<(int)(((long long)m * H + 255) / 256), 256>>>(resid, xn, (long long)m * H);
+            // FFN
+            k_rmsnorm<true><<<m, 256>>>(resid, L.ffn_norm, cur, H, EPS);
+            k_gemv_q4k<8, bf16><<<I, dim3(32, 8)>>>(L.fg, cur, (bf16*)tmpf, I, H, I, m);
+            k_gemv_q4k<8, bf16><<<I, dim3(32, 8)>>>(L.fu, cur, (bf16*)(tmpf + (size_t)8 * I), I, H, I, m);
+            k_silu_mul<<<(int)(((long long)m * I + 255) / 256), 256>>>((bf16*)tmpf, (bf16*)(tmpf + (size_t)8 * I), act, (long long)m * I);
+            k_gemv_q4k<8, bf16><<<H, dim3(32, 8)>>>(L.fd, act, oproj, H, I, H, m);
+            // post-ffn norm + residual
+            k_rmsnorm<true><<<m, 256>>>(oproj, L.post_ffw, xn, H, POST_EPS);
+            k_add_resid<<<(int)(((long long)m * H + 255) / 256), 256>>>(resid, xn, (long long)m * H);
+            CU(cudaMemcpy(xn, resid, (size_t)m * H * 2, cudaMemcpyDeviceToDevice));
+        }
+        k_rmsnorm<true><<<m, 256>>>(resid, out_norm, xn, H, EPS);  // final norm
+    }
+
+    // batch head: xn [m][H] -> logits_batch [m][VOCAB] (softcapped) -> greedy/sampled per row.
+    // Per-row GEMV<1> (the head is 202048 rows; m is small, and GEMV<8> would read past xn when
+    // m < 8). Weights are read m times, but the head is ~2.7 GB of the 15.7 GB total.
+    void head_batch(int m, int* out) {
+        for (int r = 0; r < m; r++) {
+            k_gemv_q4k<1><<<VOCAB, dim3(32, 8)>>>(head, xn + (size_t)r * H,
+                                                  logits_batch + (size_t)r * VOCAB, VOCAB, H, VOCAB);
+        }
+        k_softcap<<<(m * VOCAB + 255) / 256, 256>>>(logits_batch, m * VOCAB, LOGIT_SCALE, SOFTCAP);
+        std::vector<float> lg((size_t)m * VOCAB);
+        CU(cudaMemcpy(lg.data(), logits_batch, (size_t)m * VOCAB * 4, cudaMemcpyDeviceToHost));
+        for (int r = 0; r < m; r++) out[r] = sample_row(lg.data() + (size_t)r * VOCAB);
+    }
+
     // lm head on the last row of xn -> logits (softcapped) -> sampled token
     int head_sample() {
         k_gemv_q4k<1><<<VOCAB, dim3(32, 8)>>>(head, xn, logits, VOCAB, H);
@@ -611,7 +700,19 @@ struct Engine::Impl {
             L.k_norm = up_small(need((p + "attn_k_norm.weight").c_str()));
         }
         cap = cfg.max_ctx;
-        CU(cudaMalloc(&kv, (size_t)NL * 2 * cap * KV_ROW * 2));
+        slots = cfg.slots > 0 ? cfg.slots : 1;
+        // guard: KV [NL][2][slots][cap] must fit alongside the 15.7 GB weights
+        {
+            const size_t kv_bytes = (size_t)NL * 2 * slots * cap * KV_ROW * 2;
+            if (kv_bytes > 6ULL * 1024 * 1024 * 1024) {
+                fprintf(stderr,
+                        "glimmer: KV %zu MiB too large for %d slots x cap %d (weights 15.7 GiB); cap reduced\n",
+                        kv_bytes >> 20, slots, cap);
+                cap = (int)(6ULL * 1024 * 1024 * 1024 / ((size_t)NL * 2 * slots * KV_ROW * 2));
+                cap = (cap / 64) * 64;
+            }
+        }
+        CU(cudaMalloc(&kv, (size_t)NL * 2 * slots * cap * KV_ROW * 2));
         CU(cudaMalloc(&resid, (size_t)cfg.chunk * H * 2));
         CU(cudaMalloc(&xn, (size_t)cfg.chunk * H * 2));
         CU(cudaMalloc(&cur, (size_t)cfg.chunk * H * 2));
@@ -622,10 +723,19 @@ struct Engine::Impl {
         CU(cudaMalloc(&gated, (size_t)cfg.chunk * QD * 2));
         CU(cudaMalloc(&emb_rows, (size_t)cfg.chunk * H * 2));
         CU(cudaMalloc(&ws, (size_t)I * H * 2));
-        CU(cudaMalloc(&tmpf, (size_t)2 * I * 4));
+        CU(cudaMalloc(&tmpf, (size_t)16 * I * 4));  // batch GEMV scratch: 2 x 8 rows x I floats (fg+fu)
         CU(cudaMalloc(&logits, VOCAB * 4));
+        CU(cudaMalloc(&logits_batch, (size_t)slots * VOCAB * 4));
         CU(cudaMalloc(&pos_dev, cfg.chunk * 4));
         CU(cudaMalloc(&tok_dev, cfg.chunk * 4));
+        CU(cudaMalloc(&slot_dev, cfg.chunk * 4));
+        CU(cudaMalloc(&npos_dev, slots * 4));
+        CU(cudaMalloc(&los_dev, slots * 4));
+        slot_pos = new int[slots]();
+        slot_active = new int[slots]();
+        last_tok = new int[slots]();
+        npos_h.resize(slots);
+        los_h.resize(slots);
         logits_host.resize(VOCAB);
         return true;
     }
@@ -642,27 +752,37 @@ Engine* create(const Config& cfg) {
         delete e;
         return nullptr;
     }
+    e->max_ctx_ = e->im_->cap;
+    e->slots_ = e->im_->slots;
     return e;
 }
 void destroy(Engine* e) { delete e; }
 
 // ---------------------------------------------------------------- public ops
 
-int Engine::prefill(const int* ids, int n) {
+// prefill into slot s (slot 0 = the original single-sequence path; im.pos tracks it)
+int Engine::prefill_slot(int slot, const int* ids, int n) {
     Impl& im = *im_;
-    if (n <= 0) return -1;
-    if (im.pos + n > im.cap) return -1;
+    if (n <= 0 || slot < 0 || slot >= im.slots) return -1;
+    if (slot == 0) {
+        if (im.pos + n > im.cap) return -1;
+    } else if (im.slot_pos[slot] + n > im.cap) {
+        return -1;
+    }
     int p0 = 0;
     int mlast = 0;
+    std::vector<int> hslot;
     while (p0 < n) {
         const int m = std::min(im.cfg.chunk, n - p0);
         std::vector<int> hpos(m), htok(m);
+        hslot.assign(m, slot);
         for (int i = 0; i < m; i++) {
             hpos[i] = p0 + i;
             htok[i] = ids[p0 + i];
         }
         CU(cudaMemcpy(im.pos_dev, hpos.data(), m * 4, cudaMemcpyHostToDevice));
         CU(cudaMemcpy(im.tok_dev, htok.data(), m * 4, cudaMemcpyHostToDevice));
+        CU(cudaMemcpy(im.slot_dev, hslot.data(), m * 4, cudaMemcpyHostToDevice));
         k_deq_emb_rows<<<m, dim3(32, 8)>>>(im.emb, im.tok_dev, im.emb_rows, H);
         im.forward(m, p0);
         p0 += m;
@@ -671,84 +791,55 @@ int Engine::prefill(const int* ids, int n) {
     (void)mlast;
     // head on the last row of xn (xn holds the last chunk's mlast rows)
     const int rows = mlast;
-    if (getenv("GLIMMER_DUMP_FXN")) {
-        static FILE* ff = nullptr;
-        if (!ff) ff = fopen(getenv("GLIMMER_DUMP_FXN"), "wb");
-        if (ff) {
-            std::vector<bf16> hf((size_t)rows * H);
-            cudaMemcpy(hf.data(), im.xn, (size_t)rows * H * 2, cudaMemcpyDeviceToHost);
-            fwrite(hf.data(), 2, hf.size(), ff);
-        }
-    }
-    if (getenv("GLIMMER_NANCHK")) {
-        // resid row heads (which rows are zero?)
-        {
-            const int mrows = std::min(im.cfg.chunk, n);
-            std::vector<bf16> hr((size_t)mrows * H);
-            cudaMemcpy(hr.data(), im.resid, (size_t)mrows * H * 2, cudaMemcpyDeviceToHost);
-            printf("resid row heads:");
-            for (int r = 0; r < mrows; r++) {
-                float v;
-                uint16_t hu;
-                memcpy(&hu, &hr[(size_t)r * H], 2);
-                uint32_t uu = (uint32_t)hu << 16;
-                memcpy(&v, &uu, 4);
-                printf(" r%d=%.4f", r, v);
-            }
-            printf("\n");
-        }
-        // dump the last xn row and scan for NaN/Inf
-        std::vector<bf16> hrow(H);
-        cudaMemcpy(hrow.data(), im.xn + (size_t)(rows - 1) * H, H * 2, cudaMemcpyDeviceToHost);
-        {
-            // all xn row heads
-            const int mrows = std::min(im.cfg.chunk, n);
-            std::vector<bf16> hx((size_t)mrows * H);
-            cudaMemcpy(hx.data(), im.xn, (size_t)mrows * H * 2, cudaMemcpyDeviceToHost);
-            printf("xn row heads:");
-            for (int r = 0; r < mrows; r++) {
-                float v;
-                uint16_t hu;
-                memcpy(&hu, &hx[(size_t)r * H], 2);
-                uint32_t uu = (uint32_t)hu << 16;
-                memcpy(&v, &uu, 4);
-                printf(" r%d=%.4f", r, v);
-            }
-            printf("\n");
-        }
-        int nan = 0, inf = 0;
-        float mx = -1e30f, mn = 1e30f;
-        for (int i = 0; i < H; i++) {
-            float v;
-            {
-                uint16_t hu;
-                memcpy(&hu, &hrow[i], 2);
-                uint32_t uu = (uint32_t)hu << 16;
-                memcpy(&v, &uu, 4);
-            }
-            if (std::isnan(v)) nan++;
-            else if (std::isinf(v)) inf++;
-            else {
-                if (v > mx) mx = v;
-                if (v < mn) mn = v;
-            }
-        }
-        printf("xn last row: nan=%d inf=%d min=%.4f max=%.4f\n", nan, inf, mn, mx);
-    }
     k_gemv_q4k<1><<<VOCAB, dim3(32, 8)>>>(im.head, im.xn + (size_t)(rows - 1) * H, im.logits, VOCAB, H);
-    if (getenv("GLIMMER_DUMP_RAWLOGITS")) {
-        static FILE* lf = nullptr;
-        if (!lf) lf = fopen(getenv("GLIMMER_DUMP_RAWLOGITS"), "wb");
-        if (lf) {
-            std::vector<float> hl(VOCAB);
-            cudaMemcpy(hl.data(), im.logits, VOCAB * 4, cudaMemcpyDeviceToHost);
-            fwrite(hl.data(), 4, hl.size(), lf);
-        }
-    }
     k_softcap<<<(VOCAB + 255) / 256, 256>>>(im.logits, VOCAB, LOGIT_SCALE, SOFTCAP);
     CU(cudaMemcpy(im.logits_host.data(), im.logits, VOCAB * 4, cudaMemcpyDeviceToHost));
-    im.pos = n;
-    return im.sample_row(im.logits_host.data());
+    const int t = im.sample_row(im.logits_host.data());
+    if (slot == 0) {
+        im.pos = n;
+        im.slot_pos[0] = n;
+        im.slot_active[0] = 1;
+        im.last_tok[0] = t;
+    } else {
+        im.slot_pos[slot] = n;
+        im.slot_active[slot] = 1;
+        im.last_tok[slot] = t;
+    }
+    return t;
+}
+
+int Engine::prefill(const int* ids, int n) { return prefill_slot(0, ids, n); }
+
+// batch decode step: one GEMV pass over the active slots' rows (weights read once).
+// Rows are processed in chunks of at most 8 (the GEMV<8> tile); > 8 active slots run as
+// sequential chunks (still one weight-read pass per chunk).
+void Engine::step_batch(const int* tok, int* out) {
+    Impl& im = *im_;
+    std::vector<int> rows;
+    for (int s = 0; s < im.slots; s++)
+        if (im.slot_active[s] && im.slot_pos[s] + 1 <= im.cap) rows.push_back(s);
+    const int n = (int)rows.size();
+    if (n == 0) return;
+    for (int c0 = 0; c0 < n; c0 += 8) {
+        const int m = std::min(8, n - c0);
+        std::vector<int> hpos(m), htok(m), hslot(m);
+        for (int i = 0; i < m; i++) {
+            const int s = rows[c0 + i];
+            hpos[i] = im.slot_pos[s];
+            htok[i] = tok ? tok[s] : im.last_tok[s];
+            hslot[i] = s;
+        }
+        CU(cudaMemcpy(im.pos_dev, hpos.data(), m * 4, cudaMemcpyHostToDevice));
+        CU(cudaMemcpy(im.tok_dev, htok.data(), m * 4, cudaMemcpyHostToDevice));
+        CU(cudaMemcpy(im.slot_dev, hslot.data(), m * 4, cudaMemcpyHostToDevice));
+        k_deq_emb_rows<<<m, dim3(32, 8)>>>(im.emb, im.tok_dev, im.emb_rows, H);
+        im.forward_batch(m);
+        im.head_batch(m, out + c0);
+        for (int i = 0; i < m; i++) {
+            im.slot_pos[rows[c0 + i]] += 1;
+            im.last_tok[rows[c0 + i]] = out[c0 + i];
+        }
+    }
 }
 
 int Engine::decode(int tok) {
@@ -786,6 +877,11 @@ void Engine::set_sampling(float temperature, float top_p_, int top_k_, float min
 void Engine::reset() {
     Impl& im = *im_;
     im.pos = 0;
+    for (int s = 0; s < im.slots; s++) {
+        im.slot_pos[s] = 0;
+        im.slot_active[s] = 0;
+        im.last_tok[s] = 0;
+    }
 }
 
 void Engine::logits(float* out, int row) {
@@ -898,11 +994,17 @@ void* glimmer_create(const char* gguf_dir, const char* devices, int max_ctx, int
             if (p && *p) p++;
         }
     }
-    return create(cfg);
+    Engine* e = create(cfg);
+    return e;
 }
 void glimmer_destroy(void* e) { destroy((Engine*)e); }
 int glimmer_prefill(void* e, const int* ids, int n) { return ((Engine*)e)->prefill(ids, n); }
 int glimmer_decode(void* e, int tok) { return ((Engine*)e)->decode(tok); }
+int glimmer_prefill_slot(void* e, int slot, const int* ids, int n) {
+    return ((Engine*)e)->prefill_slot(slot, ids, n);
+}
+void glimmer_step_batch(void* e, const int* tok, int* out) { ((Engine*)e)->step_batch(tok, out); }
+int glimmer_num_slots(void* e) { return ((Engine*)e)->num_slots(); }
 void glimmer_set_sampling(void* e, float temperature, float top_p, int top_k, float min_p,
                           unsigned long long seed) {
     ((Engine*)e)->set_sampling(temperature, top_p, top_k, min_p, seed);

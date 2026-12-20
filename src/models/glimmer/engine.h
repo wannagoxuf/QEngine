@@ -36,6 +36,7 @@ struct Config {
     std::vector<int> devices = {0, 1};     // CUDA ordinals
     int max_ctx = 1048576;                 // requested max tokens of one sequence
     int chunk = 10240;                     // prefill rows per chunk
+    int slots = 1;                         // concurrent sequence slots (batch decode)
     bool graph = true;                     // decode step in one CUDA graph (off: plain launches)
     bool dflash = false;                   // DFlash-2 speculative decoding
     std::string dflash_gguf;               // drafter file (default: <gguf_dir>/dflash-*.gguf when dflash)
@@ -49,11 +50,17 @@ struct Engine {
 
     int prefill(const int* ids, int n);          // feed the prompt, return the first generated token
     int decode(int tok);                          // one token in, next token out (greedy when sampling off)
+    // batch decode: slot s's sequence continues with token tok[s] (slot must have been prefilled via
+    // prefill_slot); writes the next token of each active slot into out[s] (caller's array, >= num_slots).
+    // Greedy when sampling off. Inactive slots are skipped (out[s] untouched).
+    void step_batch(const int* tok, int* out);
+    // prefill one sequence into slot s (returns its first generated token, < 0 on failure)
+    int prefill_slot(int slot, const int* ids, int n);
+    int num_slots() const { return slots_; }
     void set_sampling(float temp, float top_p, int top_k, float min_p, unsigned long long seed);
     void reset();                                 // drop the KV state (new conversation)
     int max_context() const { return max_ctx_; }
     int vocab() const { return VOCAB; }
-    int num_slots() const { return 1; }
     int pos() const { return pos_; }
     const char* last_error() const { return err_.c_str(); }
     // load weights / KV / scratch onto the device (called by create(); public for it)
@@ -72,8 +79,10 @@ private:
     struct Impl;
     Impl* im_;
     int max_ctx_ = 0;
+    int slots_ = 1;
     std::string err_;
     int pos_ = 0;
+    friend Engine* create(const Config& cfg);
 };
 
 Engine* create(const Config& cfg);

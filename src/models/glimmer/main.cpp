@@ -61,15 +61,48 @@ int main(int argc, char** argv) {
         if (tf) { fwrite(ids.data(), 4, ids.size(), tf); fclose(tf); }
     }
 
+    int batch = 0;
+    for (int i = 1; i < argc; i++)
+        if (!strcmp(argv[i], "--batch")) batch = atoi(argv[++i]);
     glimmer::Config cfg;
     cfg.gguf_dir = gguf_dir;
     cfg.main_file = main_file;
     cfg.devices = {dev};
     cfg.max_ctx = max_ctx;
     cfg.chunk = chunk;
+    cfg.slots = batch > 0 ? batch : 1;
     glimmer::Engine* e = glimmer::create(cfg);
     if (!e) return 1;
     e->set_sampling(temp100 / 100.f, top_p, top_k, 0.f, 1234);
+    if (batch > 0) {
+        // batch mode: `batch` prompts (prompt + " i" for distinctness), prefill each into a slot,
+        // then step_batch in lockstep for n_gen steps
+        std::vector<std::vector<int>> prompts(batch);
+        for (int b = 0; b < batch; b++) {
+            std::string p2 = prompt + " [" + std::to_string(b) + "]";
+            prompts[b] = tok.encode(p2, true);
+            int t = e->prefill_slot(b, prompts[b].data(), (int)prompts[b].size());
+            if (t < 0) { fprintf(stderr, "prefill_slot %d failed\n", b); return 1; }
+            printf("slot %d: prompt %d tok, first %d\n", b, (int)prompts[b].size(), t);
+        }
+        std::vector<int> cur(batch), out(batch);
+        auto t0 = std::chrono::steady_clock::now();
+        int total = 0;
+        for (int step = 0; step < n_gen; step++) {
+            // first step: null tok -> step_batch uses each slot's prefill last_tok
+            e->step_batch(step == 0 ? nullptr : cur.data(), out.data());
+            for (int b = 0; b < batch; b++) {
+                cur[b] = out[b];
+                total++;
+            }
+        }
+        auto t1 = std::chrono::steady_clock::now();
+        double s = std::chrono::duration<double>(t1 - t0).count();
+        printf("BATCH %d slots x %d steps = %d tok in %.3f s -> AGGREGATE %.1f tok/s\n", batch, n_gen,
+               total, s, total / s);
+        glimmer::destroy(e);
+        return 0;
+    }
 
     for (int rep = 0; rep < repeat; rep++) {
         e->reset();
