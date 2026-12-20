@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <chrono>
 #include <string>
 #include <vector>
@@ -51,7 +52,27 @@ int main(int argc, char** argv) {
         fread(&prompt[0], 1, sz, f);
         fclose(f);
     }
-    std::string main_gguf = main_file.empty() ? gguf_dir + "/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf" : main_file;
+    std::string main_gguf = main_file;
+    if (main_gguf.empty()) {
+        // the single main GGUF of the directory (not mmproj / dflash)
+        std::vector<std::string> cands;
+        DIR* d = opendir(gguf_dir.c_str());
+        if (d) {
+            while (dirent* e = readdir(d)) {
+                std::string n = e->d_name;
+                if (n.size() > 5 && n.compare(n.size() - 5, 5, ".gguf") == 0 &&
+                    n.find("mmproj") == std::string::npos && n.find("dflash") == std::string::npos)
+                    cands.push_back(n);
+            }
+            closedir(d);
+        }
+        if (cands.size() != 1) {
+            fprintf(stderr, "glimmer: %d candidate GGUFs in %s (pass --main)\n", (int)cands.size(),
+                    gguf_dir.c_str());
+            return 1;
+        }
+        main_gguf = gguf_dir + "/" + cands[0];
+    }
     glimmer::Tokenizer tok(main_gguf);
     if (!tok.ok()) return 1;
     std::vector<int> ids = tok.encode(prompt, true);

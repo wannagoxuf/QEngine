@@ -661,7 +661,27 @@ struct Engine::Impl {
         CU(cudaSetDevice(dev));
         CB(cublasCreate(&bl));
         std::string err;
-        const std::string main_gguf = cfg.gguf_dir + "/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf";
+        std::string main_gguf = cfg.main_file;
+        if (main_gguf.empty()) {
+            // the single main GGUF of the directory (not mmproj / dflash)
+            std::vector<std::string> cands;
+            DIR* d = opendir(cfg.gguf_dir.c_str());
+            if (d) {
+                while (dirent* e = readdir(d)) {
+                    std::string n = e->d_name;
+                    if (n.size() > 5 && n.compare(n.size() - 5, 5, ".gguf") == 0 &&
+                        n.find("mmproj") == std::string::npos && n.find("dflash") == std::string::npos)
+                        cands.push_back(n);
+                }
+                closedir(d);
+            }
+            if (cands.size() != 1) {
+                fprintf(stderr, "glimmer: %d candidate GGUFs in %s (set Config::main_file)\n",
+                        (int)cands.size(), cfg.gguf_dir.c_str());
+                return false;
+            }
+            main_gguf = cfg.gguf_dir + "/" + cands[0];
+        }
         if (!gg.add_file(main_gguf, &err)) {
             fprintf(stderr, "glimmer: %s\n", err.c_str());
             return false;
