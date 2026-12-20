@@ -1,0 +1,109 @@
+// glimmer_run: standalone CLI (correctness + quick benchmarks). Usage:
+//   glimmer_run --gguf <dir> [--prompt TEXT | --file F] [--n 256] [--temp 0] [--top-k -1] [--top-p 1]
+//               [--max-ctx 32768] [--chunk 1024] [--device 0] [--repeat N]
+// Prints the generated text and decode tokens/s. Tokenization via llama.cpp's tokenizer (libllama.so).
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <chrono>
+#include <string>
+#include <vector>
+
+#include "engine.h"
+#include "tokenizer.h"
+
+int main(int argc, char** argv) {
+    std::string gguf_dir = "/D/home/wannago/work/models/Muse-Glimmer-1.5-30B-GGUF";
+    std::string prompt = "The capital of France is";
+    std::string file;
+    int n_gen = 64, temp100 = 0, top_k = -1, max_ctx = 32768, chunk = 1024, dev = 0, repeat = 1;
+    std::string main_file;
+    float top_p = 1.f;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--gguf")) gguf_dir = argv[++i];
+        else if (!strcmp(argv[i], "--main")) main_file = argv[++i];
+        else if (!strcmp(argv[i], "--prompt")) prompt = argv[++i];
+        else if (!strcmp(argv[i], "--file")) file = argv[++i];
+        else if (!strcmp(argv[i], "--n")) n_gen = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--temp")) temp100 = (int)(atof(argv[++i]) * 100);
+        else if (!strcmp(argv[i], "--top-k")) top_k = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--top-p")) top_p = (float)atof(argv[++i]);
+        else if (!strcmp(argv[i], "--max-ctx")) max_ctx = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--chunk")) chunk = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--device")) dev = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--repeat")) repeat = atoi(argv[++i]);
+    }
+    bool selftest = false;
+    for (int i = 1; i < argc; i++)
+        if (!strcmp(argv[i], "--selftest")) selftest = true;
+    if (selftest) {
+        const int rc = glimmer::q4k_selftest(dev);
+        printf(rc == 0 ? "SELFTEST PASS\n" : "SELFTEST FAIL\n");
+        return rc;
+    }
+    if (!file.empty()) {
+        FILE* f = fopen(file.c_str(), "rb");
+        if (!f) { fprintf(stderr, "cannot open %s\n", file.c_str()); return 1; }
+        fseek(f, 0, SEEK_END);
+        long sz = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        prompt.resize(sz);
+        fread(&prompt[0], 1, sz, f);
+        fclose(f);
+    }
+    std::string main_gguf = main_file.empty() ? gguf_dir + "/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf" : main_file;
+    glimmer::Tokenizer tok(main_gguf);
+    if (!tok.ok()) return 1;
+    std::vector<int> ids = tok.encode(prompt, true);
+    printf("prompt tokens: %d\n", (int)ids.size());
+    if (getenv("GLIMMER_DUMP_TOK")) {
+        FILE* tf = fopen(getenv("GLIMMER_DUMP_TOK"), "wb");
+        if (tf) { fwrite(ids.data(), 4, ids.size(), tf); fclose(tf); }
+    }
+
+    glimmer::Config cfg;
+    cfg.gguf_dir = gguf_dir;
+    cfg.main_file = main_file;
+    cfg.devices = {dev};
+    cfg.max_ctx = max_ctx;
+    cfg.chunk = chunk;
+    glimmer::Engine* e = glimmer::create(cfg);
+    if (!e) return 1;
+    e->set_sampling(temp100 / 100.f, top_p, top_k, 0.f, 1234);
+
+    for (int rep = 0; rep < repeat; rep++) {
+        e->reset();
+        std::vector<int> gen;
+        auto t0 = std::chrono::steady_clock::now();
+        int first = e->prefill(ids.data(), (int)ids.size());
+        auto t1 = std::chrono::steady_clock::now();
+        if (first < 0) { fprintf(stderr, "prefill failed (no room)\n"); return 1; }
+        gen.push_back(first);
+        while ((int)gen.size() < n_gen) {
+            int t = e->decode(gen.back());
+            if (t < 0) break;
+            gen.push_back(t);
+        }
+        auto t2 = std::chrono::steady_clock::now();
+        double pf_s = std::chrono::duration<double>(t1 - t0).count();
+        double dec_s = std::chrono::duration<double>(t2 - t1).count();
+        printf("prefill %d tok in %.3f s (%.0f tok/s); decode %d tok in %.3f s (%.1f tok/s)\n",
+               (int)ids.size(), pf_s, ids.size() / pf_s, (int)gen.size() - 1, dec_s,
+               (gen.size() - 1) / dec_s);
+        std::string text = tok.decode(gen);
+        printf("--- generated (%d tokens) ---\n%s\n--- end ---\n", (int)gen.size(), text.c_str());
+        if (getenv("GLIMMER_DUMP_LOGITS")) {
+            // dump the last step's logits for parity comparison with llama.cpp
+            std::vector<float> lg(202048);
+            e->logits(lg.data(), 1);
+            FILE* f = fopen(getenv("GLIMMER_DUMP_LOGITS"), "wb");
+            if (f) {
+                fwrite(lg.data(), 4, lg.size(), f);
+                fclose(f);
+                printf("logits dumped to %s\n", getenv("GLIMMER_DUMP_LOGITS"));
+            }
+        }
+    }
+    glimmer::destroy(e);
+    return 0;
+}

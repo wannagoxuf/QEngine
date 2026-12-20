@@ -1,0 +1,491 @@
+// Device kernels of the Glimmer engine. Weights stay in their on-disk Q4_K blocks (no requantization):
+// the decode GEMV dequantizes on the fly (bit-exact with llama.cpp's dequantize_q4_K), so VRAM holds the
+// 15.7 GB file and the weight-read bandwidth per token is the compressed one. Prefill dequantizes a layer
+// into a bf16 workspace and runs cublas (compute-bound there).
+// Q4_K block (144 B), layout of ggml's block_q4_K (ggml-common.h): fp16 d, fp16 dmin at offsets 0..3,
+// scales[12] at 4..15 (8 groups of 32 values, 6-bit (d,m) pairs), qs[128] at 16..143.
+// Within a 64-value sub-block (scale pair 2*il, 2*il+1): qs[l] low nibble -> value l, high nibble ->
+// value l+32 (the two interleaved halves, NOT adjacent pairs). value = d_g*nib - m_g.
+#pragma once
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+namespace glimmer {
+
+using bf16 = __nv_bfloat16;
+
+__device__ __forceinline__ float bf2f(bf16 v) { return __bfloat162float(v); }
+__device__ __forceinline__ bf16 f2bf(float v) { return __float2bfloat16_rn(v); }
+
+// ggml get_scale_min_k4 (llama.cpp dequantize.cuh), q = the block's 12 scale bytes
+__device__ __forceinline__ void get_scale_min_k4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
+    if (j < 4) {
+        d = q[j] & 63;
+        m = q[j + 4] & 63;
+    } else {
+        d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
+        m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
+    }
+}
+
+// dequant one Q4_K block (256 values) into y[8]: 32 threads. Thread tid: il = tid/8 (which 64-value
+// sub-block), ir = tid%8. Its 8 values live at 64*il + 4*ir .. +4 (low nibbles, scale 2*il) and
+// 64*il + 32 + 4*ir .. +4 (high nibbles, scale 2*il+1) -- the two interleaved halves, NOT adjacent
+// pairs. y[0..3] = the low-nibble four, y[4..7] = the high-nibble four.
+__device__ __forceinline__ void deq_q4k_block(const uint8_t* blk, int tid, float* y) {
+    const __half2 dm = *reinterpret_cast<const __half2*>(blk);  // d, dmin at offset 0
+    const float dall = __low2float(dm);
+    const float dmin = __high2float(dm);
+    const uint8_t* sc = blk + 4;   // scales[12]
+    const uint8_t* qs = blk + 16;  // qs[128]
+    const int il = tid >> 3, ir = tid & 7;
+    const int is = 2 * il;
+    uint8_t d8, m8;
+    get_scale_min_k4(is, sc, d8, m8);
+    const float d1 = dall * (float)d8, m1 = dmin * (float)m8;
+    get_scale_min_k4(is + 1, sc, d8, m8);
+    const float d2 = dall * (float)d8, m2 = dmin * (float)m8;
+    const uint8_t* q = qs + 32 * il + 4 * ir;
+#pragma unroll
+    for (int l = 0; l < 4; l++) {
+        y[l] = d1 * (float)(q[l] & 0xF) - m1;
+        y[4 + l] = d2 * (float)(q[l] >> 4) - m2;
+    }
+}
+
+// whole-tensor dequant: Q4_K [N][K] -> bf16 [N][K]. grid-stride over (row, block) pairs, one warp each.
+__global__ void k_deq_q4k_rows(const uint8_t* __restrict__ w, bf16* __restrict__ out, int N, int K) {
+    const int nblk = K / 256;
+    const int warp = threadIdx.y;
+    const int nwarp = blockDim.y;
+    for (long long b = (long long)blockIdx.x * nwarp + warp; b < (long long)N * nblk;
+         b += (long long)gridDim.x * nwarp) {
+        const int row = (int)(b / nblk), blk = (int)(b % nblk);
+        float y[8];
+        deq_q4k_block(w + ((long long)row * nblk + blk) * 144, threadIdx.x, y);
+        const int il = threadIdx.x >> 3, ir = threadIdx.x & 7;
+        bf16* o = out + (long long)row * K + (long long)blk * 256 + 64 * il + 4 * ir;
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            o[j] = f2bf(y[j]);
+            o[32 + j] = f2bf(y[4 + j]);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- norm / elementwise
+
+// y[r] = rmsnorm(x[r]) (* w if HAS_W); one block (256 threads) per row; x,y bf16 [n][H]
+template <bool HAS_W>
+__global__ void k_rmsnorm(const bf16* __restrict__ x, const bf16* __restrict__ w, bf16* __restrict__ y,
+                          int H, float eps) {
+    const int row = blockIdx.x;
+    const bf16* xr = x + (size_t)row * H;
+    bf16* yr = y + (size_t)row * H;
+    float acc = 0.f;
+    for (int i = threadIdx.x; i < H; i += blockDim.x) {
+        const float v = bf2f(xr[i]);
+        acc += v * v;
+    }
+    __shared__ float red[32];
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = acc;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        acc = threadIdx.x < (int)(blockDim.x >> 5) ? red[threadIdx.x] : 0.f;
+        for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+        if (threadIdx.x == 0) red[0] = acc;
+    }
+    __syncthreads();
+    const float rms = rsqrtf(red[0] / (float)H + eps);
+    for (int i = threadIdx.x; i < H; i += blockDim.x) {
+        const float v = bf2f(xr[i]) * rms;
+        yr[i] = f2bf(HAS_W ? v * bf2f(w[i]) : v);
+    }
+}
+
+// a += b (bf16, elementwise, in place on a)
+__global__ void k_add_resid(bf16* __restrict__ a, const bf16* __restrict__ b, long long n) {
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) a[i] = f2bf(bf2f(a[i]) + bf2f(b[i]));
+}
+
+// silu(g) * u (bf16)
+__global__ void k_silu_mul(const bf16* __restrict__ g, const bf16* __restrict__ u, bf16* __restrict__ out,
+                           long long n) {
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const float gv = bf2f(g[i]);
+        out[i] = f2bf(gv / (1.f + __expf(-gv)) * bf2f(u[i]));
+    }
+}
+
+// ---------------------------------------------------------------- RoPE (NeoX style: pairs (j, j+64))
+
+// q [n][NH][128] and k [n][NKV][128] in place at positions pos[n]. grid (NH+NKV, n), 64 threads.
+__global__ void k_rope(bf16* __restrict__ q, bf16* __restrict__ k, const int* __restrict__ pos, int n,
+                       int nh, int nk, float theta) {
+    const int row = blockIdx.y;
+    const int head = blockIdx.x;
+    const float pf = (float)pos[row];
+    bf16* t = head < nh ? q + ((size_t)row * nh + head) * 128
+                        : k + ((size_t)row * nk + (head - nh)) * 128;
+    const int j = threadIdx.x;  // [0, 64)
+    const float inv = 1.0f / powf(theta, (2.0f * (float)j) / 128.0f);
+    const float ang = pf * inv;
+    const float s = __sinf(ang), c = __cosf(ang);
+    const float x0 = bf2f(t[j]), x1 = bf2f(t[j + 64]);
+    t[j] = f2bf(x0 * c - x1 * s);
+    t[j + 64] = f2bf(x1 * c + x0 * s);
+}
+
+// ---------------------------------------------------------------- QK-norm (RMS over the 128 head dims)
+
+// q [n][nq][128] * qw, k [n][nk][128] * kw (kw may be null = weightless), in place. grid (nq+nk, n).
+__global__ void k_qknorm(bf16* __restrict__ q, const bf16* __restrict__ qw, int nq,
+                         bf16* __restrict__ k, const bf16* __restrict__ kw, int nk, float eps) {
+    const int row = blockIdx.y;
+    const int head = blockIdx.x;
+    bf16* t;
+    const bf16* w;
+    if (head < nq) {
+        t = q + ((size_t)row * nq + head) * 128;
+        w = qw;
+    } else {
+        t = k + ((size_t)row * nk + (head - nq)) * 128;
+        w = kw;
+    }
+    float acc = 0.f;
+#pragma unroll
+    for (int i = threadIdx.x; i < 128; i += 32) {
+        const float v = bf2f(t[i]);
+        acc += v * v;
+    }
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+    const float rms = rsqrtf(__shfl_sync(0xffffffffu, acc, 0) / 128.f + eps);
+#pragma unroll
+    for (int i = threadIdx.x; i < 128; i += 32) {
+        const float v = bf2f(t[i]) * rms;
+        t[i] = f2bf(w ? v * bf2f(w[i]) : v);
+    }
+}
+
+// ---------------------------------------------------------------- decode attention (GQA, one row)
+
+// One block (256 threads) per q head: scores over KV rows [lo, n) with a block-reduced dot (like
+// k_attn_pf), online softmax, threads 0..31 accumulate the 128 output dims. KV rows [cap][NKV*128];
+// q head h uses kv head h / (NH/NKV). out [NH][128] bf16.
+template <bool SLIDING>
+__global__ void k_attn_dec(const bf16* __restrict__ q, const bf16* __restrict__ K, const bf16* __restrict__ V,
+                           bf16* __restrict__ out, int n, int lo, float kq_scale) {
+    const int head = blockIdx.x;
+    constexpr int NH_ = 32, NKV_ = 2, RATIO = NH_ / NKV_;
+    const int kvh = head / RATIO;
+    const int tid = threadIdx.x;
+    const bf16* qh = q + head * 128;
+    float o0 = 0.f, o1 = 0.f, o2 = 0.f, o3 = 0.f;
+    float m_i = -1e30f, l_i = 0.f;
+    __shared__ float sred[8];
+    for (int r = lo; r < n; r++) {
+        const bf16* kr = K + (size_t)r * (NKV_ * 128) + kvh * 128;
+        float s = 0.f;
+        if (tid < 128) s = bf2f(qh[tid]) * bf2f(kr[tid]);
+        for (int off = 16; off > 0; off >>= 1) s += __shfl_down_sync(0xffffffffu, s, off);
+        if ((tid & 31) == 0) sred[tid >> 5] = s;
+        __syncthreads();
+        s = sred[0] + sred[1] + sred[2] + sred[3] + sred[4] + sred[5] + sred[6] + sred[7];
+        __syncthreads();
+        const float m_new = fmaxf(m_i, s * kq_scale);
+        const float sc = __expf(m_i - m_new);
+        const float p = __expf(s * kq_scale - m_new);
+        l_i = l_i * sc + p;
+        m_i = m_new;
+        if (tid < 32) {
+            const bf16* vr = V + (size_t)r * (NKV_ * 128) + kvh * 128 + tid * 4;
+            o0 = o0 * sc + p * bf2f(vr[0]);
+            o1 = o1 * sc + p * bf2f(vr[1]);
+            o2 = o2 * sc + p * bf2f(vr[2]);
+            o3 = o3 * sc + p * bf2f(vr[3]);
+        }
+    }
+    if (tid < 32) {
+        const float inv = 1.0f / l_i;
+        bf16* orow = out + head * 128 + tid * 4;
+        orow[0] = f2bf(o0 * inv);
+        orow[1] = f2bf(o1 * inv);
+        orow[2] = f2bf(o2 * inv);
+        orow[3] = f2bf(o3 * inv);
+    }
+}
+
+// ---------------------------------------------------------------- prefill attention (causal, one row)
+
+// Naive causal attention for a prompt chunk: one block (256 threads) per (row, q head); scores over
+// [lo, row] (lo = row-2047 for sliding layers) in LOCAL row coordinates; K/V rows are absolute
+// (base + r). K/V [cap][NKV*128] bf16 (already normed + rope'd). Q [m][32][128], out [m][32][128].
+// All threads share the score (block-reduced dot); threads 0..31 accumulate the 128 output dims.
+template <bool SLIDING>
+__global__ void k_attn_pf(const bf16* __restrict__ Q, const bf16* __restrict__ K, const bf16* __restrict__ V,
+                          bf16* __restrict__ out, int base, int qstride, float kq_scale) {
+    const int row = blockIdx.y;
+    const int head = blockIdx.x;
+    constexpr int NH_ = 32, NKV_ = 2, RATIO = NH_ / NKV_;
+    const int kvh = head / RATIO;
+    const int lo = SLIDING ? max(0, row - 2047) : 0;
+    const int tid = threadIdx.x;
+    const bf16* qh = Q + (size_t)row * qstride + head * 128;
+    float o0 = 0.f, o1 = 0.f, o2 = 0.f, o3 = 0.f;
+    float m_i = -1e30f, l_i = 0.f;
+    __shared__ float sred[8];
+    for (int r = lo; r <= row; r++) {
+        const bf16* kr = K + (size_t)(base + r) * (NKV_ * 128) + kvh * 128;
+        float s = 0.f;
+        if (tid < 128) s = bf2f(qh[tid]) * bf2f(kr[tid]);
+        for (int off = 16; off > 0; off >>= 1) s += __shfl_down_sync(0xffffffffu, s, off);
+        if ((tid & 31) == 0) sred[tid >> 5] = s;
+        __syncthreads();
+        s = sred[0] + sred[1] + sred[2] + sred[3] + sred[4] + sred[5] + sred[6] + sred[7];
+        __syncthreads();
+        const float m_new = fmaxf(m_i, s * kq_scale);
+        const float sc = __expf(m_i - m_new);
+        const float p = __expf(s * kq_scale - m_new);
+        l_i = l_i * sc + p;
+        m_i = m_new;
+        if (tid < 32) {
+            const bf16* vr = V + (size_t)(base + r) * (NKV_ * 128) + kvh * 128 + tid * 4;
+            o0 = o0 * sc + p * bf2f(vr[0]);
+            o1 = o1 * sc + p * bf2f(vr[1]);
+            o2 = o2 * sc + p * bf2f(vr[2]);
+            o3 = o3 * sc + p * bf2f(vr[3]);
+        }
+    }
+    if (tid < 32) {
+        const float inv = 1.0f / l_i;
+        bf16* orow = out + ((size_t)row * NH_ + head) * 128 + tid * 4;
+        orow[0] = f2bf(o0 * inv);
+        orow[1] = f2bf(o1 * inv);
+        orow[2] = f2bf(o2 * inv);
+        orow[3] = f2bf(o3 * inv);
+    }
+}
+
+// ---------------------------------------------------------------- decode GEMV (Q4_K native)
+
+// y[n] = sum_k W[n][k] * x[k], W Q4_K [N][K] (K multiple of 256), x bf16 [K], y fp32 [N].
+// One block (256 threads = 8 warps) per output row; warp w covers Q4_K blocks w, w+8, ...
+// Each lane dequantizes 8 values of a block and FMAs against x. Multi-row: R rows of x at once.
+template <int R>
+__global__ void k_gemv_q4k(const uint8_t* __restrict__ W, const bf16* __restrict__ x, float* __restrict__ y,
+                           int N, int K) {
+    const int row = blockIdx.x;
+    const int nblk = K / 256;
+    const int warp = threadIdx.y, lane = threadIdx.x;
+    const uint8_t* wrow = W + (long long)row * nblk * 144;
+    const int il = lane >> 3, ir = lane & 7;
+    float acc[R];
+#pragma unroll
+    for (int r = 0; r < R; r++) acc[r] = 0.f;
+    for (int b = warp; b < nblk; b += 8) {
+        const uint8_t* blk = wrow + (long long)b * 144;
+        float wv[8];
+        deq_q4k_block(blk, lane, wv);
+        const bf16* xlo = x + (long long)b * 256 + 64 * il + 4 * ir;
+        const bf16* xhi = xlo + 32;
+#pragma unroll
+        for (int r = 0; r < R; r++) {
+            const bf16* xr = xlo + (long long)r * K;
+            const bf16* xrh = xhi + (long long)r * K;
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                acc[r] += wv[j] * bf2f(xr[j]);
+                acc[r] += wv[4 + j] * bf2f(xrh[j]);
+            }
+        }
+    }
+    // warp reduce each acc
+#pragma unroll
+    for (int r = 0; r < R; r++)
+        for (int off = 16; off > 0; off >>= 1) acc[r] += __shfl_down_sync(0xffffffffu, acc[r], off);
+    __shared__ float sh[8][R];
+    if (lane == 0)
+#pragma unroll
+        for (int r = 0; r < R; r++) sh[warp][r] = acc[r];
+    __syncthreads();
+    if (threadIdx.x == 0 && warp == 0) {
+#pragma unroll
+        for (int r = 0; r < R; r++) {
+            float s = 0.f;
+#pragma unroll
+            for (int w = 0; w < 8; w++) s += sh[w][r];
+            y[(long long)r * N + row] = s;
+        }
+    }
+}
+
+// Q4_K self-test data: the dequant reference (ggml-quants.c semantics) and a small GEMV check kernel
+// input. Kept in kernels.cuh so the .so carries it (build-time verified by glimmer_run --selftest).
+
+// ---------------------------------------------------------------- sampling helpers
+
+// argmax over logits (fp32 [V]) -> single int (block per nothing: one block, grid-stride)
+__global__ void k_argmax(const float* __restrict__ logits, int V, int* __restrict__ out_tok) {
+    __shared__ float bv[256];
+    __shared__ int bi[256];
+    float bm = -1e30f;
+    int ai = 0;
+    for (int i = threadIdx.x; i < V; i += blockDim.x) {
+        if (logits[i] > bm) {
+            bm = logits[i];
+            ai = i;
+        }
+    }
+    bv[threadIdx.x] = bm;
+    bi[threadIdx.x] = ai;
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (threadIdx.x < off && bv[threadIdx.x + off] > bv[threadIdx.x]) {
+            const float t = bv[threadIdx.x];
+            bv[threadIdx.x] = bv[threadIdx.x + off];
+            bv[threadIdx.x + off] = t;
+            const int ti = bi[threadIdx.x];
+            bi[threadIdx.x] = bi[threadIdx.x + off];
+            bi[threadIdx.x + off] = ti;
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) *out_tok = bi[0];
+}
+
+// ---------------------------------------------------------------- small helpers (decode path)
+
+// fp32 -> bf16 pack (n elements)
+__global__ void k_pack_f32_bf16(const float* __restrict__ in, bf16* __restrict__ out, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = f2bf(in[i]);
+}
+
+// QK-norm on the packed decode projection row layout [q 32x128 | k 2x128 | v 2x128] (stride elements).
+// grid (34, m), 32 threads. q heads [0, nqh), k heads [nqh, nqh+nkh).
+__global__ void k_qknorm_strided(bf16* __restrict__ proj, const bf16* __restrict__ qw, int nqh,
+                                 const bf16* __restrict__ kw, int nkh, int stride, float eps) {
+    const int row = blockIdx.y;
+    const int head = blockIdx.x;
+    bf16* t;
+    const bf16* w;
+    if (head < nqh) {
+        t = proj + (size_t)row * stride + head * 128;
+        w = qw;
+    } else {
+        t = proj + (size_t)row * stride + nqh * 128 + (head - nqh) * 128;
+        w = kw;
+    }
+    float acc = 0.f;
+#pragma unroll
+    for (int i = threadIdx.x; i < 128; i += 32) {
+        const float v = bf2f(t[i]);
+        acc += v * v;
+    }
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+    const float rms = rsqrtf(__shfl_sync(0xffffffffu, acc, 0) / 128.f + eps);
+#pragma unroll
+    for (int i = threadIdx.x; i < 128; i += 32) {
+        const float v = bf2f(t[i]) * rms;
+        t[i] = f2bf(w ? v * bf2f(w[i]) : v);
+    }
+}
+
+// RoPE on the packed projection layout (local layers only). grid (34, m), 64 threads.
+__global__ void k_rope_strided(bf16* __restrict__ proj, const int* __restrict__ pos, int nqh, int nkh, int stride,
+                               float theta) {
+    const int row = blockIdx.y;
+    const int head = blockIdx.x;
+    const float pf = (float)pos[row];
+    bf16* t = head < nqh ? proj + (size_t)row * stride + head * 128
+                         : proj + (size_t)row * stride + nqh * 128 + (head - nqh) * 128;
+    const int j = threadIdx.x;  // [0, 64)
+    const float inv = 1.0f / powf(theta, (2.0f * (float)j) / 128.0f);
+    const float ang = pf * inv;
+    const float s = __sinf(ang), c = __cosf(ang);
+    const float x0 = bf2f(t[j]), x1 = bf2f(t[j + 64]);
+    t[j] = f2bf(x0 * c - x1 * s);
+    t[j + 64] = f2bf(x1 * c + x0 * s);
+}
+
+// write the k and v parts of the packed projection rows into the layer KV cache at absolute positions.
+// proj rows: [.. | k 256 | v 256 | ..] stride elements; k at offset qd, v at qd + 256. grid (m,), 128 threads.
+// write the k and v parts of the packed projection rows into the layer KV cache at absolute
+// positions: K -> kvk + p*256, V -> kvv + p*256 (separate regions). grid (m,), 128 threads.
+__global__ void k_kv_write(const bf16* __restrict__ proj, bf16* __restrict__ kvk, bf16* __restrict__ kvv, int qd,
+                           int stride, const int* __restrict__ pos, int cap) {
+    const int row = blockIdx.x;
+    const int p = pos[row];
+    if (p >= cap) return;
+    const bf16* src = proj + (size_t)row * stride + qd;  // k 256 then v 256
+    bf16* dk = kvk + (size_t)p * 256;
+    bf16* dv = kvv + (size_t)p * 256;
+    for (int i = threadIdx.x; i < 256; i += blockDim.x) {
+        dk[i] = src[i];
+        dv[i] = src[256 + i];
+    }
+}
+
+// decode gate: out = sigmoid(g_fp32) * a_bf16 (n elements)
+__global__ void k_sigmoid_mul_pack(const float* __restrict__ g, const bf16* __restrict__ a, bf16* __restrict__ out,
+                                   int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = f2bf(1.0f / (1.0f + __expf(-g[i])) * bf2f(a[i]));
+}
+
+// prefill gate: out = sigmoid(g_bf16) * a_bf16
+__global__ void k_sigmoid_mul_bf16(const bf16* __restrict__ g, const bf16* __restrict__ a, bf16* __restrict__ out,
+                                   long long n) {
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const float gv = bf2f(g[i]);
+        out[i] = f2bf((1.0f / (1.0f + __expf(-gv))) * bf2f(a[i]));
+    }
+}
+
+// decode FFN: out = silu(g_fp32) * u_fp32
+__global__ void k_silu_pack(const float* __restrict__ g, const float* __restrict__ u, bf16* __restrict__ out,
+                            int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const float gv = g[i];
+        out[i] = f2bf(gv / (1.0f + __expf(-gv)) * u[i]);
+    }
+}
+
+// batched embedding dequant: rows tok[0..m) of the Q4_K [VOCAB][H] table -> out [m][H] bf16.
+// one block (256 threads) per row.
+__global__ void k_deq_emb_rows(const uint8_t* __restrict__ emb, const int* __restrict__ tok, bf16* __restrict__ out,
+                               int H) {
+    const int row = blockIdx.x;
+    const int nblk = H / 256;
+    const uint8_t* w = emb + (long long)tok[row] * nblk * 144;
+    // 8 warps x 32 lanes; warp w covers blocks w, w+8, ...
+    const int warp = threadIdx.y, lane = threadIdx.x;
+    const int il = lane >> 3, ir = lane & 7;
+    for (int b = warp; b < nblk; b += 8) {
+        float y[8];
+        deq_q4k_block(w + (long long)b * 144, lane, y);
+        bf16* o = out + (long long)row * H + (long long)b * 256 + 64 * il + 4 * ir;
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            o[j] = f2bf(y[j]);
+            o[32 + j] = f2bf(y[4 + j]);
+        }
+    }
+}
+
+// final logit transform: l = cap * tanh(l * scale / cap)
+__global__ void k_softcap(float* __restrict__ logits, int V, float scale, float cap) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < V) {
+        const float x = logits[i] * scale / cap;
+        logits[i] = cap * tanhf(x);
+    }
+}
+
+}  // namespace glimmer
