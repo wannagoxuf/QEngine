@@ -173,56 +173,54 @@ __global__ void k_qknorm(bf16* __restrict__ q, const bf16* __restrict__ qw, int 
 
 // ---------------------------------------------------------------- batch decode attention (GQA, one row per slot)
 
-// One block (256 threads) per (q head, slot): scores over that slot's KV rows [lo, n) with a
-// block-reduced dot, online softmax, threads 0..31 accumulate the 128 output dims. q [rows][qstride]
-// (row = slot, q of head h at row*qstride + h*128); K/V [slots][cap][NKV*128] (per-slot regions,
-// stride cap*NKV*128); npos/los [slots]. out [slots][NH][128].
+// forward declaration (defined with the decode attention below, shared by both kernels)
+__device__ __forceinline__ void attn_warp_seg(const bf16* qh, const bf16* K, const bf16* V, int kvh, int r0, int r1,
+                                              float kq_scale, float* m_o, float* l_o, float* o);
+
+// One block (256 threads = 8 warps) per (q head, slot): warp-level split-K over that slot's KV rows
+// [lo, n) (same scheme as k_attn_dec). q [rows][qstride] (row = slot, q of head h at row*qstride +
+// h*128); K/V [slots][cap][NKV*128] (per-slot regions, stride cap*NKV*128); npos/los [slots].
+// out [slots][NH][128].
 template <bool SLIDING>
 __global__ void k_attn_dec_slot(const bf16* __restrict__ q, const bf16* __restrict__ K, const bf16* __restrict__ V,
                                 bf16* __restrict__ out, const int* __restrict__ npos, const int* __restrict__ los,
                                 int cap, int qstride, float kq_scale, int head0 = 0, int nho = 32 * 128) {
     const int head = blockIdx.x;
     const int slot = blockIdx.y;
-    constexpr int NKV_ = 2, RATIO = 32 / NKV_;  // GQA ratio is global (32 q / 2 kv heads)
+    constexpr int RATIO = NH / NKV;
     const int kvh = (head0 + head) / RATIO;
-    const int tid = threadIdx.x;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int n = npos[slot];
     const int lo = SLIDING ? los[slot] : 0;
-    const bf16* qh = q + (size_t)slot * qstride + head * 128;
-    const bf16* Ks = K + (size_t)slot * cap * (NKV_ * 128);
-    const bf16* Vs = V + (size_t)slot * cap * (NKV_ * 128);
-    float o0 = 0.f, o1 = 0.f, o2 = 0.f, o3 = 0.f;
-    float m_i = -1e30f, l_i = 0.f;
-    __shared__ float sred[8];
-    for (int r = lo; r < n; r++) {
-        const bf16* kr = Ks + (size_t)r * (NKV_ * 128) + kvh * 128;
-        float s = 0.f;
-        if (tid < 128) s = bf2f(qh[tid]) * bf2f(kr[tid]);
-        for (int off = 16; off > 0; off >>= 1) s += __shfl_down_sync(0xffffffffu, s, off);
-        if ((tid & 31) == 0) sred[tid >> 5] = s;
-        __syncthreads();
-        s = sred[0] + sred[1] + sred[2] + sred[3] + sred[4] + sred[5] + sred[6] + sred[7];
-        __syncthreads();
-        const float m_new = fmaxf(m_i, s * kq_scale);
-        const float sc = __expf(m_i - m_new);
-        const float p = __expf(s * kq_scale - m_new);
-        l_i = l_i * sc + p;
-        m_i = m_new;
-        if (tid < 32) {
-            const bf16* vr = Vs + (size_t)r * (NKV_ * 128) + kvh * 128 + tid * 4;
-            o0 = o0 * sc + p * bf2f(vr[0]);
-            o1 = o1 * sc + p * bf2f(vr[1]);
-            o2 = o2 * sc + p * bf2f(vr[2]);
-            o3 = o3 * sc + p * bf2f(vr[3]);
-        }
+    const bf16* qh = q + (size_t)slot * qstride + head * HD;
+    const bf16* Ks = K + (size_t)slot * cap * (NKV * HD);
+    const bf16* Vs = V + (size_t)slot * cap * (NKV * HD);
+    // warp-level split-K over this slot's KV rows [lo, n) (same scheme as k_attn_dec)
+    const int tot = n - lo;
+    const int per = (tot + 7) / 8;
+    const int r0 = lo + warp * per;
+    const int r1 = min(r0 + per, n);
+    __shared__ float sm[8], sl[8], so[8][HD];
+    float m_w = -1e30f, l_w = 0.f;
+    attn_warp_seg(qh, Ks, Vs, kvh, r0, r1, kq_scale, &m_w, &l_w, so[warp]);
+    if (lane == 0) {
+        sm[warp] = m_w;
+        sl[warp] = l_w;
     }
-    if (tid < 32) {
-        const float inv = 1.0f / l_i;
-        bf16* orow = out + (size_t)slot * nho + head * 128 + tid * 4;
-        orow[0] = f2bf(o0 * inv);
-        orow[1] = f2bf(o1 * inv);
-        orow[2] = f2bf(o2 * inv);
-        orow[3] = f2bf(o3 * inv);
+    __syncthreads();
+    float M = sm[0];
+#pragma unroll
+    for (int w = 1; w < 8; w++) M = fmaxf(M, sm[w]);
+    if (threadIdx.x < HD) {
+        const int i = threadIdx.x;
+        float L = 0.f, O = 0.f;
+#pragma unroll
+        for (int w = 0; w < 8; w++) {
+            const float scale = __expf(sm[w] - M);
+            L += sl[w] * scale;
+            O += so[w][i] * scale;
+        }
+        out[(size_t)slot * nho + head * HD + i] = f2bf(O / L);
     }
 }
 
