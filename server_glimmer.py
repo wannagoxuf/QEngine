@@ -37,7 +37,11 @@ class Engine:
             raise SystemExit("tokenizer load failed")
         # engine
         dev = f"{device}"
-        self.eng = self.lib.glimmer_create(gguf_dir.encode(), dev.encode(), max_ctx, chunk)
+        self.lib.glimmer_create2.restype = ctypes.c_void_p
+        self.lib.glimmer_create2.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_char_p]
+        self.eng = self.lib.glimmer_create2(gguf_dir.encode(), dev.encode(), max_ctx, chunk, self.main_gguf.encode())
+        if not self.eng and main_gguf:
+            raise SystemExit(f"engine create failed for {main_gguf}")
         if not self.eng:
             raise SystemExit("engine create failed")
         self.lock = threading.Lock()
@@ -151,7 +155,7 @@ def main():
     ap.add_argument("--lib", default="build_glimmer/libqglimmer.so")
     ap.add_argument("--max-ctx", type=int, default=32768)
     ap.add_argument("--chunk", type=int, default=1024)
-    ap.add_argument("--device", type=int, default=0)
+    ap.add_argument("--device", type=str, default="0")
     ap.add_argument("--main", default=None, help="explicit main model GGUF path")
     args = ap.parse_args()
     Handler.engine = Engine(args.lib, args.gguf_dir, args.max_ctx, args.chunk, args.device, args.main)

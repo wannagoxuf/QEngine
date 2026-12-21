@@ -253,7 +253,7 @@ __global__ void k_kv_write_slot(const bf16* __restrict__ proj, bf16* __restrict_
 // k_attn_pf), online softmax, threads 0..31 accumulate the 128 output dims. KV rows [cap][NKV*128];
 // q head h uses kv head h / (NH/NKV). out [NH][128] bf16.
 template <bool SLIDING>
-__global__ void k_attn_dec(const bf16* __restrict__ q, const bf16* __restrict__ K, const bf16* __restrict__ V,
+__global__ void k_attn_dec_old(const bf16* __restrict__ q, const bf16* __restrict__ K, const bf16* __restrict__ V,
                            bf16* __restrict__ out, int n, int lo, float kq_scale, int head0 = 0,
                            int nho = 32 * 128) {
     const int head = blockIdx.x;
@@ -293,6 +293,93 @@ __global__ void k_attn_dec(const bf16* __restrict__ q, const bf16* __restrict__ 
         orow[1] = f2bf(o1 * inv);
         orow[2] = f2bf(o2 * inv);
         orow[3] = f2bf(o3 * inv);
+    }
+}
+
+// ---------------------------------------------------------------- decode attention (GQA, one row)
+//
+// Warp-level split-K: one block (256 threads = 8 warps) per q head. The KV rows [lo, n) are split
+// into 8 contiguous segments, one per warp; each warp runs its own online softmax over its segment
+// with a warp-reduced dot (32 lanes x 4 dims = 128) and accumulates its 128 output dims in
+// registers -- no __syncthreads inside the row loop (the old block-reduced version paid two syncs
+// per KV row, which dominated long contexts). The 8 per-warp (m, l, o) partials are merged once at
+// the end with the flash-attention split formula:
+//   M = max_w m_w;  L = sum_w l_w * exp(m_w - M);  O = sum_w o_w * exp(m_w - M) / L.
+// Eight warps read eight different KV segments concurrently, so the weight/KV reads of one head
+// overlap across the card's memory system instead of serialising on a per-row barrier.
+
+// one warp's online-softmax pass over KV rows [r0, r1) of one kv head; qh = the 128 q dims.
+// Returns the warp's partial (m, l) and writes its 128 accumulated output dims to o[128].
+__device__ __forceinline__ void attn_warp_seg(const bf16* qh, const bf16* K, const bf16* V, int kvh, int r0, int r1,
+                                              float kq_scale, float* m_o, float* l_o, float* o) {
+    const int lane = threadIdx.x & 31;
+    float m_i = -1e30f, l_i = 0.f;
+    float o0 = 0.f, o1 = 0.f, o2 = 0.f, o3 = 0.f;
+    const bf16* q4 = qh + lane * 4;
+    const float q0 = bf2f(q4[0]), q1 = bf2f(q4[1]), q2 = bf2f(q4[2]), q3 = bf2f(q4[3]);
+    for (int r = r0; r < r1; r++) {
+        const bf16* kr = K + (size_t)r * (NKV * HD) + kvh * HD + lane * 4;
+        float s = q0 * bf2f(kr[0]) + q1 * bf2f(kr[1]) + q2 * bf2f(kr[2]) + q3 * bf2f(kr[3]);
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
+        const float m_new = fmaxf(m_i, s * kq_scale);
+        const float sc = __expf(m_i - m_new);
+        const float p = __expf(s * kq_scale - m_new);
+        l_i = l_i * sc + p;
+        m_i = m_new;
+        const bf16* vr = V + (size_t)r * (NKV * HD) + kvh * HD + lane * 4;
+        o0 = o0 * sc + p * bf2f(vr[0]);
+        o1 = o1 * sc + p * bf2f(vr[1]);
+        o2 = o2 * sc + p * bf2f(vr[2]);
+        o3 = o3 * sc + p * bf2f(vr[3]);
+    }
+    *m_o = m_i;
+    *l_o = l_i;
+    o[lane * 4 + 0] = o0;
+    o[lane * 4 + 1] = o1;
+    o[lane * 4 + 2] = o2;
+    o[lane * 4 + 3] = o3;
+}
+
+// One block (256 threads = 8 warps) per q head: warp w takes KV segment w of [lo, n).
+template <bool SLIDING>
+__global__ void k_attn_dec(const bf16* __restrict__ q, const bf16* __restrict__ K, const bf16* __restrict__ V,
+                           bf16* __restrict__ out, int n, int lo, float kq_scale, int head0 = 0,
+                           int nho = 32 * 128) {
+    const int head = blockIdx.x;
+    constexpr int RATIO = NH / NKV;
+    const int kvh = (head0 + head) / RATIO;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const bf16* qh = q + head * HD;
+    // split [lo, n) into 8 contiguous segments (warp w -> segment w)
+    const int tot = n - lo;
+    const int per = (tot + 7) / 8;
+    const int r0 = lo + warp * per;
+    const int r1 = min(r0 + per, n);
+    // per-warp partials live in shared memory (the warp's 32 lanes fill so[warp][0..127] together;
+    // a per-thread local array would leave most elements unwritten)
+    __shared__ float sm[8], sl[8], so[8][HD];
+    float m_w = -1e30f, l_w = 0.f;
+    attn_warp_seg(qh, K, V, kvh, r0, r1, kq_scale, &m_w, &l_w, so[warp]);
+    if (lane == 0) {
+        sm[warp] = m_w;
+        sl[warp] = l_w;
+    }
+    __syncthreads();
+    float M = sm[0];
+#pragma unroll
+    for (int w = 1; w < 8; w++) M = fmaxf(M, sm[w]);
+    // each thread sums the rescaled partials for its output dims
+    if (threadIdx.x < HD) {
+        const int i = threadIdx.x;
+        float L = 0.f, O = 0.f;
+#pragma unroll
+        for (int w = 0; w < 8; w++) {
+            const float scale = __expf(sm[w] - M);
+            L += sl[w] * scale;
+            O += so[w][i] * scale;
+        }
+        out[head * HD + i] = f2bf(O / L);
     }
 }
 

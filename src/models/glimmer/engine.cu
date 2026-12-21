@@ -1161,9 +1161,16 @@ int q4k_selftest(int dev) {
 
 extern "C" {
 
+void* glimmer_create2(const char* gguf_dir, const char* devices, int max_ctx, int chunk, const char* main_file);
 void* glimmer_create(const char* gguf_dir, const char* devices, int max_ctx, int chunk) {
+    return glimmer_create2(gguf_dir, devices, max_ctx, chunk, nullptr);
+}
+// main_file: explicit main GGUF when the directory holds more than one candidate (e.g. a Q4_K and
+// a Q6_K main model side by side); nullptr = the single muse-glimmer .gguf in the directory.
+void* glimmer_create2(const char* gguf_dir, const char* devices, int max_ctx, int chunk, const char* main_file) {
     Config cfg;
     cfg.gguf_dir = gguf_dir ? gguf_dir : "";
+    cfg.main_file = main_file ? main_file : "";
     cfg.max_ctx = max_ctx > 0 ? max_ctx : 32768;
     cfg.chunk = chunk > 0 ? chunk : 1024;
     if (devices && *devices) {
