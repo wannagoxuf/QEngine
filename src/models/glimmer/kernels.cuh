@@ -180,11 +180,11 @@ __global__ void k_qknorm(bf16* __restrict__ q, const bf16* __restrict__ qw, int 
 template <bool SLIDING>
 __global__ void k_attn_dec_slot(const bf16* __restrict__ q, const bf16* __restrict__ K, const bf16* __restrict__ V,
                                 bf16* __restrict__ out, const int* __restrict__ npos, const int* __restrict__ los,
-                                int cap, int qstride, float kq_scale) {
+                                int cap, int qstride, float kq_scale, int head0 = 0, int nho = 32 * 128) {
     const int head = blockIdx.x;
     const int slot = blockIdx.y;
-    constexpr int NH_ = 32, NKV_ = 2, RATIO = NH_ / NKV_;
-    const int kvh = head / RATIO;
+    constexpr int NKV_ = 2, RATIO = 32 / NKV_;  // GQA ratio is global (32 q / 2 kv heads)
+    const int kvh = (head0 + head) / RATIO;
     const int tid = threadIdx.x;
     const int n = npos[slot];
     const int lo = SLIDING ? los[slot] : 0;
@@ -218,7 +218,7 @@ __global__ void k_attn_dec_slot(const bf16* __restrict__ q, const bf16* __restri
     }
     if (tid < 32) {
         const float inv = 1.0f / l_i;
-        bf16* orow = out + ((size_t)slot * NH_ + head) * 128 + tid * 4;
+        bf16* orow = out + (size_t)slot * nho + head * 128 + tid * 4;
         orow[0] = f2bf(o0 * inv);
         orow[1] = f2bf(o1 * inv);
         orow[2] = f2bf(o2 * inv);
@@ -254,10 +254,11 @@ __global__ void k_kv_write_slot(const bf16* __restrict__ proj, bf16* __restrict_
 // q head h uses kv head h / (NH/NKV). out [NH][128] bf16.
 template <bool SLIDING>
 __global__ void k_attn_dec(const bf16* __restrict__ q, const bf16* __restrict__ K, const bf16* __restrict__ V,
-                           bf16* __restrict__ out, int n, int lo, float kq_scale) {
+                           bf16* __restrict__ out, int n, int lo, float kq_scale, int head0 = 0,
+                           int nho = 32 * 128) {
     const int head = blockIdx.x;
-    constexpr int NH_ = 32, NKV_ = 2, RATIO = NH_ / NKV_;
-    const int kvh = head / RATIO;
+    constexpr int NKV_ = 2, RATIO = 32 / NKV_;  // GQA ratio is global (32 q / 2 kv heads)
+    const int kvh = (head0 + head) / RATIO;
     const int tid = threadIdx.x;
     const bf16* qh = q + head * 128;
     float o0 = 0.f, o1 = 0.f, o2 = 0.f, o3 = 0.f;
@@ -287,7 +288,7 @@ __global__ void k_attn_dec(const bf16* __restrict__ q, const bf16* __restrict__ 
     }
     if (tid < 32) {
         const float inv = 1.0f / l_i;
-        bf16* orow = out + head * 128 + tid * 4;
+        bf16* orow = out + head * 128 + tid * 4;  // decode: single row, no slot stride
         orow[0] = f2bf(o0 * inv);
         orow[1] = f2bf(o1 * inv);
         orow[2] = f2bf(o2 * inv);
@@ -303,11 +304,12 @@ __global__ void k_attn_dec(const bf16* __restrict__ q, const bf16* __restrict__ 
 // All threads share the score (block-reduced dot); threads 0..31 accumulate the 128 output dims.
 template <bool SLIDING>
 __global__ void k_attn_pf(const bf16* __restrict__ Q, const bf16* __restrict__ K, const bf16* __restrict__ V,
-                          bf16* __restrict__ out, int base, int qstride, float kq_scale) {
+                          bf16* __restrict__ out, int base, int qstride, float kq_scale, int head0 = 0,
+                          int nho = 32 * 128) {
     const int row = blockIdx.y;
     const int head = blockIdx.x;
-    constexpr int NH_ = 32, NKV_ = 2, RATIO = NH_ / NKV_;
-    const int kvh = head / RATIO;
+    constexpr int NKV_ = 2, RATIO = 32 / NKV_;  // GQA ratio is global (32 q / 2 kv heads)
+    const int kvh = (head0 + head) / RATIO;
     const int lo = SLIDING ? max(0, row - 2047) : 0;
     const int tid = threadIdx.x;
     const bf16* qh = Q + (size_t)row * qstride + head * 128;
@@ -338,7 +340,7 @@ __global__ void k_attn_pf(const bf16* __restrict__ Q, const bf16* __restrict__ K
     }
     if (tid < 32) {
         const float inv = 1.0f / l_i;
-        bf16* orow = out + ((size_t)row * NH_ + head) * 128 + tid * 4;
+        bf16* orow = out + (size_t)row * nho + head * 128 + tid * 4;
         orow[0] = f2bf(o0 * inv);
         orow[1] = f2bf(o1 * inv);
         orow[2] = f2bf(o2 * inv);
@@ -568,6 +570,312 @@ __global__ void k_softcap(float* __restrict__ logits, int V, float scale, float 
     if (i < V) {
         const float x = logits[i] * scale / cap;
         logits[i] = cap * tanhf(x);
+    }
+}
+
+// ---------------------------------------------------------------- TP2 tensor-parallel collectives
+//
+// Slim all-reduce fused with the residual add and the next RMSNorm (Glimmer's post-attn / post-ffw
+// post-norms: x = resid + norm(sublayer(x))). Arithmetic contract -- identical on every rank:
+//   v  = own + peer partial            (fp32 add is commutative -> bitwise identical on both)
+//   xb = bf16(v)                       (the single-card path stores projection outputs as bf16)
+//   xn = bf16(rmsnorm(xb) * w)         (w may be null)
+//   res += xn
+// ngpu == 1 never launches these (the host runs the v1 single-card chain instead).
+//
+// Transport (ngpu == 2, P2P over the peer-access patch; 26.3 GB/s measured SM-store):
+// this rank SM-stores its partial rows into the PEER's receive buffer, raises the peer's flag;
+// the peer spins on its LOCAL flag, reads its LOCAL buffer, sums, then raises THIS rank's cons
+// word so the next write generation may overwrite. Two slots per direction (parity of the call
+// index) so a fast rank may run one collective ahead while the slow rank still reads the other
+// slot -- the peer-to-peer flag / cons words are compared with == against the call index (exact
+// match), never <, so a rank that lags more than one slot simply waits (no false release, no
+// buffer overwrite race).
+// Call index: a HOST-side counter, identical on both ranks because the host issues the two
+// ranks' kernels of one layer in lock-step (rank 0's AR then rank 1's AR, alternating per layer).
+// The index is passed as a kernel argument -- no device-side sequence to drift.
+// Per-rank control words, all in this rank's memory (the peer writes flag/cons over P2P):
+//   ctl[0] flag[2]  peer's partial for call idx (slot idx%2) is ready   (peer sets; I spin ==)
+//   ctl[1] cons[2]  the peer finished reading my call idx's rows        (peer sets; I spin ==)
+//   ctl[2] doneW    write-phase block arrival counter   (local)
+//   ctl[3] doneR    read-phase block arrival counter    (local)
+// grid: few blocks, all resident; each block grid-strides over rows and owns whole rows (per-row
+// rmsnorm needs no cross-block reduction).
+
+struct TpCtl {
+    unsigned* w;         // [4] flag[2], cons[2], doneW, doneR (device memory of this rank)
+    void* peer_recv;     // the peer's receive buffer for this collective (I store my rows there)
+    unsigned* peer_ctl;  // the peer's ctl word array (I raise peer flag/cons over P2P)
+    unsigned idx;        // this collective's call index (host-side, identical on both ranks)
+};
+
+__device__ __forceinline__ void st_rel_sys(unsigned* p, unsigned v) {
+    asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+}
+__device__ __forceinline__ unsigned ld_acq_sys(const unsigned* p) {
+    unsigned v;
+    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    return v;
+}
+
+// one row of quads (H/4) from src to dst (P2P or local), thread-strided
+template <bool FP32>
+__device__ __forceinline__ void tp_copy_row(char* __restrict__ dst, const char* __restrict__ src, size_t off, int n4) {
+    if constexpr (FP32) {
+        const float4* s4 = reinterpret_cast<const float4*>(src + off);
+        float4* d4 = reinterpret_cast<float4*>(dst + off);
+        for (int i = threadIdx.x; i < n4; i += blockDim.x) d4[i] = s4[i];
+    } else {
+        const uint2* s2 = reinterpret_cast<const uint2*>(src + off);
+        uint2* d2 = reinterpret_cast<uint2*>(dst + off);
+        for (int i = threadIdx.x; i < n4; i += blockDim.x) d2[i] = s2[i];
+    }
+}
+// read quad i of one row from a local buffer
+template <bool FP32>
+__device__ __forceinline__ float4 tp_load_q4(const char* buf, size_t off, int i) {
+    if constexpr (FP32) return reinterpret_cast<const float4*>(buf + off)[i];
+    const uint2 u = reinterpret_cast<const uint2*>(buf + off)[i];
+    const __nv_bfloat162 a = *reinterpret_cast<const __nv_bfloat162*>(&u.x);
+    const __nv_bfloat162 b = *reinterpret_cast<const __nv_bfloat162*>(&u.y);
+    const float2 fa = __bfloat1622float2(a), fb = __bfloat1622float2(b);
+    return make_float4(fa.x, fa.y, fb.x, fb.y);
+}
+
+// All-reduce fused: resid += bf16(own + peer partial); xn = bf16(rmsnorm(xb) * norm_w).
+// partial: [m][H] (FP32 ? fp32 : bf16). my_recv: this rank's receive buffer (the peer stores there).
+template <bool FP32, bool HAS_NORM>
+__global__ void k_ar_fused(bf16* resid, const char* partial, int m, int H,
+                           char* my_recv, TpCtl tp, const bf16* norm_w, float eps,
+                           bf16* xn) {
+#ifdef GLIMMER_AR_ENTRY
+    if (blockIdx.x == 0 && threadIdx.x == 0) resid[0] = f2bf(123.f);  // "kernel ran" marker
+#endif
+    const unsigned s = tp.idx;       // call index (host-side, exact)
+    const int slot = s & 1;          // two slots per direction
+    const int n4 = H / 4;            // quads per row
+    const size_t rowb = FP32 ? (size_t)H * 4 : (size_t)H * 2;  // bytes per row
+    const size_t slotoff = (size_t)slot * m * rowb;  // slot stride in the receive buffer
+    // ---- write phase: wait the peer's cons for the slot I am about to overwrite (the peer must
+    // have finished reading it -- cons[slot] == s-2, or the slot was never used: s < 2),
+    // then store my rows into the peer's recv slot; the last block raises the peer's flag.
+    if (threadIdx.x == 0) {
+        const unsigned need = s >= 2 ? s - 2 : 0;  // cons values seen: 0 (init) then s-2, s-1, ...
+        unsigned spins = 0;
+        while (ld_acq_sys(tp.w + 2 + slot) != need) {
+            if (++spins > 50000000u) {  // ~seconds of spinning: report and give up
+                printf("[ardbg] W-stall idx=%u slot=%d need=%u cons=%u\n", s, slot, need,
+                       ld_acq_sys(tp.w + 2 + slot));
+                break;
+            }
+            __nanosleep(64);
+        }
+    }
+    __syncthreads();
+    for (int r = blockIdx.x; r < m; r += gridDim.x)
+        tp_copy_row<FP32>((char*)tp.peer_recv + slotoff, partial, (size_t)r * rowb, n4);
+    // every writing thread fences its own stores, then the block syncs, so the flag raised by
+    // thread 0 (after all blocks arrived) orders ALL of this block's peer writes -- a fence by
+    // thread 0 alone would not cover the other threads' stores.
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        if (atomicAdd(tp.w + 4, 1u) == gridDim.x - 1) {
+            tp.w[4] = 0;
+            st_rel_sys(tp.peer_ctl + slot, s);  // peer flag[slot] = s
+        }
+    }
+    // ---- read phase: wait my flag[slot] == s (the peer's rows are here), sum.
+    if (threadIdx.x == 0) {
+        unsigned spins = 0;
+        while (ld_acq_sys(tp.w + slot) != s) {
+            if (++spins > 50000000u) {
+                printf("[ardbg] R-stall idx=%u slot=%d flag=%u\n", s, slot, ld_acq_sys(tp.w + slot));
+                break;
+            }
+            __nanosleep(64);
+        }
+    }
+    __syncthreads();
+    // per-row staging of xb (bf16-rounded fp32) so the norm pass needs no second peer read
+    extern __shared__ float sv[];  // [H] floats when HAS_NORM
+    for (int r = blockIdx.x; r < m; r += gridDim.x) {
+        const size_t off = (size_t)r * rowb;
+        bf16* rr = resid + (size_t)r * H;
+        float q = 0.f;  // sum of squares of xb (per row)
+        for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+            // (inline-repro formulation: float* indexing, no char* arithmetic)
+            const float4* prow = reinterpret_cast<const float4*>(partial + off);
+            const float4* rrow = reinterpret_cast<const float4*>(my_recv + slotoff + off);
+            float4 v = prow[i];
+            {
+                const float4 peer = rrow[i];
+#ifdef GLIMMER_AR_DBG
+                {  // debug: xn = own (cols 0-3) | peer (cols 4-7) | my_recv ptr bits (cols 8-11)
+                    __nv_bfloat162* xo = reinterpret_cast<__nv_bfloat162*>(xn + (size_t)r * H);
+                    const int c = 4 * i;
+                    if (c < 12) {
+                        if (c < 4) { xo[c / 2] = __floats2bfloat162_rn(v.x, v.y); }
+                        else if (c < 8) { xo[c / 2] = __floats2bfloat162_rn(peer.x, peer.y); }
+                        else {
+                            // write the raw peer value into resid so nothing overwrites it later
+                            const float4 praw = tp_load_q4<FP32>(my_recv + slotoff, (size_t)r * rowb, i);
+                            float* rr2 = reinterpret_cast<float*>(resid) + (size_t)r * H + 4 * i;
+                            rr2[0] = praw.x; rr2[1] = praw.y; rr2[2] = praw.z; rr2[3] = praw.w;
+                        }
+                    }
+                }
+#endif
+                v = make_float4(v.x + peer.x, v.y + peer.y, v.z + peer.z, v.w + peer.w);
+            }
+            const __nv_bfloat162 lo = __floats2bfloat162_rn(v.x, v.y);
+            const __nv_bfloat162 hi = __floats2bfloat162_rn(v.z, v.w);
+            const float2 flo = __bfloat1622float2(lo), fhi = __bfloat1622float2(hi);
+            if constexpr (HAS_NORM) {
+                sv[4 * i + 0] = flo.x;
+                sv[4 * i + 1] = flo.y;
+                sv[4 * i + 2] = fhi.x;
+                sv[4 * i + 3] = fhi.y;
+            } else {
+                rr[4 * i + 0] = f2bf(bf2f(rr[4 * i + 0]) + flo.x);
+                rr[4 * i + 1] = f2bf(bf2f(rr[4 * i + 1]) + flo.y);
+                rr[4 * i + 2] = f2bf(bf2f(rr[4 * i + 2]) + fhi.x);
+                rr[4 * i + 3] = f2bf(bf2f(rr[4 * i + 3]) + fhi.y);
+            }
+            q += flo.x * flo.x + flo.y * flo.y + fhi.x * fhi.x + fhi.y * fhi.y;
+        }
+        if constexpr (HAS_NORM) {
+            // ---- pass 2: xn = bf16(rmsnorm(xb) * w); resid += xn  (Glimmer's post-norm residual)
+            __shared__ float sred[8];
+            for (int o = 16; o > 0; o >>= 1) q += __shfl_down_sync(0xffffffffu, q, o);
+            if ((threadIdx.x & 31) == 0) sred[threadIdx.x >> 5] = q;
+            __syncthreads();
+            float tot = 0.f;
+#pragma unroll
+            for (int w = 0; w < 8; w++) tot += sred[w];
+            const float rms = rsqrtf(tot / (float)H + eps);
+            bf16* xo = xn + (size_t)r * H;
+            for (int i = threadIdx.x; i < H; i += blockDim.x) {
+                const bf16 xnv = f2bf(sv[i] * rms * bf2f(norm_w[i]));
+                xo[i] = xnv;
+                rr[i] = f2bf(bf2f(rr[i]) + bf2f(xnv));
+            }
+            __syncthreads();
+        }
+    }
+    if (threadIdx.x == 0) {
+        if (atomicAdd(tp.w + 5, 1u) == gridDim.x - 1) {  // read phase done -> release the peer
+            tp.w[5] = 0;
+            st_rel_sys(tp.peer_ctl + 2 + slot, s);  // peer cons[slot]: I have read call s
+        }
+    }
+}
+
+// Local all-reduce reduce phase (DMA transport): resid += bf16(own + peer); xn = bf16(rmsnorm(xb)*w).
+// own: [m][H] (FP32 ? fp32 : bf16); peer: the peer's rows, already copied into this card's memory
+// (same layout). One block per row (grid-strided), per-row norm in two passes (xb staged in shared).
+template <bool FP32>
+__global__ void k_ar_reduce(bf16* __restrict__ resid, const char* __restrict__ own, const char* __restrict__ peer,
+                            int m, int H, const bf16* __restrict__ norm_w, float eps, bf16* __restrict__ xn) {
+    const int n4 = H / 4;
+    const size_t rowb = FP32 ? (size_t)H * 4 : (size_t)H * 2;
+    extern __shared__ float sv[];  // [H] floats
+    for (int r = blockIdx.x; r < m; r += gridDim.x) {
+        const size_t off = (size_t)r * rowb;
+        bf16* rr = resid + (size_t)r * H;
+        float q = 0.f;
+        for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+            const float4 a = tp_load_q4<FP32>(own, off, i);
+            const float4 b = tp_load_q4<FP32>(peer, off, i);
+#ifdef GLIMMER_RT_DBG
+            if (blockIdx.x == 0 && threadIdx.x == 0 && i == 0)
+                printf("k_ar_reduce r=%d i=%d own=(%f,%f,%f,%f) peer=(%f,%f,%f,%f)\n", r, i, a.x, a.y, a.z, a.w,
+                       b.x, b.y, b.z, b.w);
+#endif
+            const float4 v = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+            const __nv_bfloat162 lo = __floats2bfloat162_rn(v.x, v.y);
+            const __nv_bfloat162 hi = __floats2bfloat162_rn(v.z, v.w);
+            const float2 flo = __bfloat1622float2(lo), fhi = __bfloat1622float2(hi);
+            sv[4 * i + 0] = flo.x;
+            sv[4 * i + 1] = flo.y;
+            sv[4 * i + 2] = fhi.x;
+            sv[4 * i + 3] = fhi.y;
+            q += flo.x * flo.x + flo.y * flo.y + fhi.x * fhi.x + fhi.y * fhi.y;
+        }
+        __shared__ float sred[8];
+        for (int o = 16; o > 0; o >>= 1) q += __shfl_down_sync(0xffffffffu, q, o);
+        if ((threadIdx.x & 31) == 0) sred[threadIdx.x >> 5] = q;
+        __syncthreads();
+        float tot = 0.f;
+#pragma unroll
+        for (int w = 0; w < 8; w++) tot += sred[w];
+        const float rms = rsqrtf(tot / (float)H + eps);
+        bf16* xo = xn + (size_t)r * H;
+        for (int i = threadIdx.x; i < H; i += blockDim.x) {
+            const bf16 xnv = f2bf(sv[i] * rms * bf2f(norm_w[i]));
+            xo[i] = xnv;
+            rr[i] = f2bf(bf2f(rr[i]) + bf2f(xnv));
+        }
+        __syncthreads();
+    }
+}
+
+// DMA all-gather assembly: full[r][0..Vh) = my half, full[r][Vh..2Vh) = the peer's half (already
+// copied into this card's memory). mine / peer_half: [m][Vh] fp32; full: [m][2*Vh] fp32.
+__global__ void k_ag_assemble(const float* __restrict__ mine, const float* __restrict__ peer_half,
+                              float* __restrict__ full, int m, int Vh) {
+    for (long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x; idx < (long long)m * 2 * Vh;
+         idx += (long long)gridDim.x * blockDim.x) {
+        const int r = (int)(idx / (2 * Vh));
+        const int i = (int)(idx % (2 * Vh));
+        full[idx] = i < Vh ? mine[(size_t)r * Vh + i] : peer_half[(size_t)r * Vh + (i - Vh)];
+    }
+}
+
+// lm-head all-gather (TP): this rank's half of the vocab logits -> the peer's aggregate buffer
+// over P2P; then the peer's half (already in my buffer) completes my full rows. `mine` and
+// `my_agg` are [m][Vh] (row-major, Vh = local vocab rows); `full` is [m][2*Vh] assembled per row
+// as [my half | peer half], preserving vocab order. Same flag/cons protocol as k_ar_fused.
+__global__ void k_ag_logits(const float* __restrict__ mine, float* __restrict__ full, int m, int Vh,
+                            float* __restrict__ my_agg, TpCtl tp) {
+    const unsigned s = tp.idx;
+    const int slot = s & 1;
+    const long long n = (long long)m * Vh;
+    const size_t slotoff = (size_t)slot * n * 4;
+    if (threadIdx.x == 0) {
+        const unsigned need = s >= 2 ? s - 2 : 0;
+        while (ld_acq_sys(tp.w + 2 + slot) != need) __nanosleep(64);
+    }
+    __syncthreads();
+    float* peer_agg = (float*)((char*)tp.peer_recv + slotoff);
+    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += (long long)gridDim.x * blockDim.x)
+        peer_agg[i] = mine[i];
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        if (atomicAdd(tp.w + 4, 1u) == gridDim.x - 1) {
+            tp.w[4] = 0;
+            st_rel_sys(tp.peer_ctl + slot, s);
+        }
+    }
+    if (threadIdx.x == 0)
+        while (ld_acq_sys(tp.w + slot) != s) __nanosleep(64);
+    __syncthreads();
+    // per-row assembly: full[r][0..Vh) = my half, full[r][Vh..2Vh) = the peer's half.
+    // full == nullptr (the non-sampling rank): skip the assembly, the collective still runs.
+    if (full != nullptr)
+        for (long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x; idx < (long long)m * 2 * Vh;
+             idx += (long long)gridDim.x * blockDim.x) {
+            const int r = (int)(idx / (2 * Vh));
+            const int i = (int)(idx % (2 * Vh));
+            full[idx] = i < Vh ? mine[(size_t)r * Vh + i] : my_agg[(size_t)r * Vh + (i - Vh)];
+        }
+    if (threadIdx.x == 0) {
+        if (atomicAdd(tp.w + 5, 1u) == gridDim.x - 1) {
+            tp.w[5] = 0;
+            st_rel_sys(tp.peer_ctl + 2 + slot, s);
+        }
     }
 }
 

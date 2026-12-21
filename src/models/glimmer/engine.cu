@@ -1,7 +1,16 @@
-// Glimmer engine implementation (v1: single card, Q4_K native weights).
-// Load: GGUF mmap -> cudaMemcpy the Q4_K blocks as-is (no requantization); F32/BF16 small tensors (norms)
-// converted to bf16 on the host. Prefill: per layer, dequant the weight into a bf16 workspace and run
-// cublas (compute-bound). Decode: k_gemv_q4k reads the Q4_K blocks directly (bandwidth-bound, compressed).
+// Glimmer engine implementation (v2: tensor-parallel over 1-2 cards, Q4_K native weights).
+// Load: GGUF mmap -> Q4_K blocks uploaded as-is (row-split for q/gate/ffn_gate/ffn_up/lm_head via
+// contiguous byte ranges; column-split for attn_output/ffn_down via cudaMemcpy2D block ranges --
+// Q4_K blocks are 256 columns and every split point is block-aligned, so the split is a pure byte
+// slice: no dequantization, no requantization, weights stay compressed on both cards).
+// k/v projections and the KV cache are REPLICATED (2 KV heads, window/GQA needs both locally; the
+// replication costs 2x0.96 MB/layer of reads, negligible next to the 272 MB/layer of split weights).
+// Decode: GEMV reads the Q4_K blocks directly (bandwidth-bound, compressed). Prefill: per layer,
+// dequant the local shard into a bf16 workspace and run cublas.
+// TP collectives: k_ar_fused fuses the all-reduce of the o_proj / ffn_down partials with the
+// residual add and the post-norm (Glimmer: x = resid + norm(sublayer(x))); k_ag_assemble gathers the
+// split lm-head logits. Transport is P2P SM stores + flag/cons words (comm.cuh's design, slimmed);
+// ngpu == 1 degenerates to the exact single-card arithmetic of v1.
 #include "engine.h"
 
 #include <cuda_runtime.h>
@@ -36,14 +45,14 @@ namespace glimmer {
         cublasStatus_t _s = (x);                                                                                    \
         if (_s != CUBLAS_STATUS_SUCCESS) {                                                                          \
             fprintf(stderr, "glimmer: cublas error %d at %s:%d\n", (int)_s, __FILE__, __LINE__);                    \
-            abort();                                                                                               \
+            abort();                                                                                                \
         }                                                                                                          \
     } while (0)
 
 namespace {
 
 constexpr int KV_ROW = NKV * HD;      // 256 bf16 per K (or V) row per layer
-constexpr int PSTRIDE = QD + 2 * KD;  // packed projection row: [q 4096 | k 256 | v 256]
+constexpr int NGMAX = 2;              // cards this engine runs on
 constexpr float LOGIT_SCALE = 0.19611613513818404f;
 
 // host-side bf16 helpers (kernels.cuh's are __device__)
@@ -68,15 +77,15 @@ inline bf16 h_f2bf(float v) {
 }
 
 struct LayerW {
-    const uint8_t* q = nullptr;    // Q4_K [4096][6656]
-    const uint8_t* k = nullptr;    // Q4_K [256][6656]
-    const uint8_t* v = nullptr;    // Q4_K [256][6656]
-    const uint8_t* gate = nullptr; // Q4_K [4096][6656]  (attn output gate)
-    const uint8_t* o = nullptr;    // Q4_K [6656][4096]
-    const uint8_t* fg = nullptr;   // Q4_K [19968][6656]
-    const uint8_t* fu = nullptr;   // Q4_K [19968][6656]
-    const uint8_t* fd = nullptr;   // Q4_K [6656][19968]
-    bf16* attn_norm = nullptr;     // [6656] bf16
+    const uint8_t* q = nullptr;    // Q4_K [QD_loc][H]   (row-split by q head)
+    const uint8_t* k = nullptr;    // Q4_K [KD][H]       (replicated)
+    const uint8_t* v = nullptr;    // Q4_K [KD][H]       (replicated)
+    const uint8_t* gate = nullptr; // Q4_K [QD_loc][H]   (row-split by q head)
+    const uint8_t* o = nullptr;    // Q4_K [H][QD_loc]   (column-split by q head)
+    const uint8_t* fg = nullptr;   // Q4_K [I_loc][H]    (row-split)
+    const uint8_t* fu = nullptr;   // Q4_K [I_loc][H]    (row-split)
+    const uint8_t* fd = nullptr;   // Q4_K [H][I_loc]    (column-split)
+    bf16* attn_norm = nullptr;     // [H] bf16 (replicated)
     bf16* ffn_norm = nullptr;
     bf16* post_attn = nullptr;
     bf16* post_ffw = nullptr;
@@ -157,47 +166,75 @@ inline void ref_deq_q4k(const uint8_t* blk, float* out) {
 struct Engine::Impl {
     Config cfg;
     GgufModel gg;
-    int dev = 0;
-    cublasHandle_t bl = nullptr;
+    int ngpu = 1;
+    int devs[NGMAX] = {0, 1};
+    cublasHandle_t bl[NGMAX] = {nullptr, nullptr};
 
-    // weights on the device (Q4_K raw blocks / bf16 small tensors)
-    const uint8_t* emb = nullptr;  // Q4_K [VOCAB][H]
-    const uint8_t* head = nullptr; // Q4_K [VOCAB][H]
-    bf16* out_norm = nullptr;      // [H]
-    LayerW layers[NL];
+    // TP geometry (this engine's rank is always the calling thread's current device; the host
+    // issues both ranks' kernels interleaved per layer, so every rank's state lives side by side)
+    int QD_loc = QD;    // local q dim (4096 / ngpu)
+    int I_loc = I;      // local FFN intermediate
+    int V_loc = VOCAB;  // local vocab rows of the lm head
+    int NH_loc = NH;    // local q heads
+    int pstride = QD + 2 * KD;
 
-    // KV cache: per layer, per K/V, per slot: [NL][2][slots][cap][KV_ROW] bf16, rows = absolute
-    // positions. slots = concurrent sequences (1 = the original single-sequence engine)
-    bf16* kv = nullptr;
+    // weights on the device, per rank (Q4_K raw blocks / bf16 small tensors)
+    const uint8_t* emb[NGMAX] = {nullptr, nullptr};   // Q4_K [VOCAB][H] (replicated)
+    const uint8_t* head[NGMAX] = {nullptr, nullptr};  // Q4_K [V_loc][H] (row-split)
+    bf16* out_norm[NGMAX] = {nullptr, nullptr};       // [H] (replicated)
+    LayerW LW[NGMAX][NL];
+
+    // KV cache: REPLICATED on both ranks. per layer, per K/V, per slot: [NL][2][slots][cap][KV_ROW]
+    bf16* kv[NGMAX] = {nullptr, nullptr};
     int cap = 0;
     int slots = 1;
 
-    // helper: pointer to slot's K (is_v=0) or V (is_v=1) region of layer l
-    bf16* kv_region(int l, int is_v, int slot) const {
-        return kv + ((size_t)l * 2 + is_v) * (size_t)slots * cap * KV_ROW + (size_t)slot * cap * KV_ROW;
+    bf16* kv_region(int rk, int l, int is_v, int slot) const {
+        return kv[rk] + ((size_t)l * 2 + is_v) * (size_t)slots * cap * KV_ROW + (size_t)slot * cap * KV_ROW;
     }
 
-    // scratch
-    bf16 *resid = nullptr, *xn = nullptr, *cur = nullptr;
-    bf16* proj = nullptr;   // [chunk][PSTRIDE] packed q/k/v (ld = PSTRIDE)
-    bf16* oproj = nullptr;  // [chunk][H] o_proj / ffn_down output (ld = H)
-    bf16* act = nullptr;    // [chunk][I] FFN gate / silu result (ld = I)
-    bf16* ubuf = nullptr;   // [chunk][I] FFN up (ld = I)
-    bf16* gated = nullptr;  // [chunk][QD] gated attn output (ld = QD)
-    bf16* emb_rows = nullptr;  // [chunk][H]
-    bf16* ws = nullptr;        // prefill weight workspace (I*H bf16)
-    float* tmpf = nullptr;     // decode GEMV output scratch (2*I floats)
-    float* logits = nullptr;   // [VOCAB]
-    int* pos_dev = nullptr;    // [chunk] absolute positions of the current chunk
-    int* tok_dev = nullptr;    // [chunk]
-    int* slot_dev = nullptr;   // [chunk] slot id per row
-    float* logits_batch = nullptr;  // [slots][VOCAB] batch head outputs
-    int* slot_pos = nullptr;        // [slots] current position per slot (host side)
-    int* slot_active = nullptr;     // [slots] 1 if the slot has a sequence
-    int* last_tok = nullptr;        // [slots] last generated token per slot (host side)
-    int* npos_dev = nullptr;        // [slots] valid KV rows per slot (device)
-    int* los_dev = nullptr;         // [slots] first visible KV row per slot (device)
+    // scratch, per rank
+    bf16 *resid[NGMAX] = {nullptr}, *xn[NGMAX] = {nullptr}, *cur[NGMAX] = {nullptr};
+    bf16* proj[NGMAX] = {nullptr};    // [chunk][pstride] packed q/k/v
+    bf16* oproj[NGMAX] = {nullptr};   // [chunk][H] o_proj / ffn_down output (= prefill AR partial)
+    bf16* act[NGMAX] = {nullptr};     // [chunk][I_loc] FFN gate / silu result
+    bf16* ubuf[NGMAX] = {nullptr};    // [chunk][I_loc] FFN up
+    bf16* gated[NGMAX] = {nullptr};   // [chunk][QD_loc] gated attn output
+    bf16* emb_rows[NGMAX] = {nullptr};  // [chunk][H]
+    bf16* ws[NGMAX] = {nullptr};        // prefill weight workspace (I_loc*H bf16)
+    float* tmpf[NGMAX] = {nullptr};     // decode GEMV output scratch
+    float* ar_part[NGMAX] = {nullptr};  // decode AR partial [8][H] fp32 (o / ffn_down output)
+    float* logits[NGMAX] = {nullptr};   // [V_loc] local head half
+    float* logits_full = nullptr;       // [VOCAB] gathered full row (rank 0 samples from it)
+    int* pos_dev[NGMAX] = {nullptr};
+    int* tok_dev[NGMAX] = {nullptr};
+    int* slot_dev[NGMAX] = {nullptr};
+    float* logits_batch[NGMAX] = {nullptr};  // [slots][V_loc]
+    float* logits_batch_full = nullptr;      // [slots][VOCAB]
+    int* slot_pos = nullptr;                 // [slots] host side
+    int* slot_active = nullptr;
+    int* last_tok = nullptr;
+    int* npos_dev[NGMAX] = {nullptr};
+    int* los_dev[NGMAX] = {nullptr};
     std::vector<int> npos_h, los_h;
+
+    // TP collectives (ngpu == 2): asynchronous flag/cons P2P protocol (k_ar_fused / k_ag_logits).
+    // Each rank's ctl words [flag[2], cons[2], doneW, doneR]; the peer writes this rank's flag /
+    // cons over P2P. ar_idx is the host-side call index (identical on both ranks because the host
+    // issues the two ranks' collectives in lock-step); two slots (idx parity) let a fast rank run
+    // one collective ahead. ar_recv[r] / ag_recv[r] are this rank's receive buffers (the peer
+    // stores its rows / logit half here over P2P).
+    unsigned* ctl[NGMAX] = {nullptr, nullptr};
+    char* ar_recv[NGMAX] = {nullptr, nullptr};   // 2 slots x [8][H] fp32 (decode) / [chunk][H] bf16
+    char* ag_recv[NGMAX] = {nullptr, nullptr};   // 2 slots x [8][V_loc] fp32
+    TpCtl tp_ar[NGMAX], tp_ag[NGMAX];
+    unsigned ar_idx[NGMAX] = {1, 1};  // call index (1-based: 0 is the "never used" sentinel)
+    // DMA AR transport: each rank copies its partial into the peer's recv on its own AR stream,
+    // records an event, and the peer's stream waits on it (cross-device event) -- this syncs only
+    // the copy, not the whole device, so the two cards' compute overlaps across the collective.
+    cudaStream_t ar_st[NGMAX] = {nullptr, nullptr};
+    cudaEvent_t ar_ev[NGMAX][2] = {{nullptr, nullptr}, {nullptr, nullptr}};  // [rank][parity]
+    bool tp_on = false;
 
     // sampling state
     float temp = 0.f, top_p = 1.f, min_p = 0.f;
@@ -206,7 +243,7 @@ struct Engine::Impl {
     std::mt19937_64 rng{1234};
     std::vector<float> logits_host;
 
-    int pos = 0;  // tokens in the current sequence
+    int pos = 0;  // tokens in the current sequence (slot 0)
 
     const GgTensor* need(const char* name) {
         const GgTensor* t = gg.find(name);
@@ -217,7 +254,7 @@ struct Engine::Impl {
         return t;
     }
 
-    bf16* up_small(const GgTensor* t) {
+    bf16* up_small(int rk, const GgTensor* t) {
         const uint64_t n = t->ne[0];
         std::vector<bf16> h(n);
         for (uint64_t i = 0; i < n; i++) {
@@ -242,248 +279,271 @@ struct Engine::Impl {
             h[i] = h_f2bf(v);
         }
         bf16* d;
+        CU(cudaSetDevice(devs[rk]));
         CU(cudaMalloc(&d, n * 2));
         CU(cudaMemcpy(d, h.data(), n * 2, cudaMemcpyHostToDevice));
         return d;
     }
 
-    const uint8_t* up_q4k(const GgTensor* t) {
+    const uint8_t* up_q4k(int rk, const GgTensor* t) {
         uint8_t* d;
+        CU(cudaSetDevice(devs[rk]));
         CU(cudaMalloc(&d, t->nbytes));
         CU(cudaMemcpy(d, t->data, t->nbytes, cudaMemcpyHostToDevice));
         return d;
     }
 
-    // Y[m][N] (row-major, ld) = X[m][K] @ W[N][K]^T, W bf16 row-major
-    void gemm(const bf16* W, int N, int K, const bf16* X, int m, bf16* Y, int ld) {
-        const float alpha = 1.f, beta = 0.f;
-        CB(cublasGemmEx(bl, CUBLAS_OP_T, CUBLAS_OP_N, N, m, K, &alpha, W, CUDA_R_16BF, K, X, CUDA_R_16BF, K, &beta,
-                        Y, CUDA_R_16BF, ld, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+    // Q4_K [N][K] row range [row0, row0+nrows): contiguous bytes (rows are nblk*144 B each)
+    const uint8_t* up_q4k_rows(int rk, const GgTensor* t, uint64_t row0, uint64_t nrows) {
+        const uint64_t nblk = t->ne[0] / 256;
+        const uint64_t bytes = nrows * nblk * 144;
+        uint8_t* d;
+        CU(cudaSetDevice(devs[rk]));
+        CU(cudaMalloc(&d, bytes));
+        CU(cudaMemcpy(d, t->data + row0 * nblk * 144, bytes, cudaMemcpyHostToDevice));
+        return d;
     }
 
-    void deq_to_ws(const uint8_t* wq4k, int N, int K) {
+    // Q4_K [N][K] column range of Q4_K blocks [blk0, blk0+nblk2): one cudaMemcpy2D (the blocks of
+    // a row are contiguous; rows are strided by the full nblk*144). Pure byte slice -- the Q4_K
+    // codes are never touched.
+    const uint8_t* up_q4k_cols(int rk, const GgTensor* t, uint64_t blk0, uint64_t nblk2) {
+        const uint64_t nblk = t->ne[0] / 256;
+        uint64_t rows, cols;
+        if (!gg.dims2(t, &rows, &cols)) {
+            fprintf(stderr, "glimmer: %s is not 2-D\n", t->name.c_str());
+            abort();
+        }
+        const size_t spitch = (size_t)nblk * 144, dpitch = (size_t)nblk2 * 144, width = dpitch;
+        uint8_t* d;
+        CU(cudaSetDevice(devs[rk]));
+        CU(cudaMalloc(&d, rows * dpitch));
+        CU(cudaMemcpy2D(d, dpitch, t->data + blk0 * 144, spitch, width, rows, cudaMemcpyHostToDevice));
+        return d;
+    }
+
+    // Y[m][N] (row-major, ld) = X[m][K] @ W[N][K]^T, W bf16 row-major, on rank rk
+    void gemm(int rk, const bf16* W, int N, int K, const bf16* X, int m, bf16* Y, int ld) {
+        const float alpha = 1.f, beta = 0.f;
+        CB(cublasSetStream(bl[rk], nullptr));
+        CB(cublasGemmEx(bl[rk], CUBLAS_OP_T, CUBLAS_OP_N, N, m, K, &alpha, W, CUDA_R_16BF, K, X, CUDA_R_16BF, K,
+                        &beta, Y, CUDA_R_16BF, ld, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+    }
+
+    void deq_to_ws(int rk, const uint8_t* wq4k, int N, int K) {
         const int nblk = K / 256;
         const long long total = (long long)N * nblk;
         const int nwarp = 8;
         const int grid = (int)std::min<long long>((total + nwarp - 1) / nwarp, 16384);
-        k_deq_q4k_rows<<<grid, dim3(32, nwarp)>>>(wq4k, ws, N, K);
+        CU(cudaSetDevice(devs[rk]));
+        k_deq_q4k_rows<<<grid, dim3(32, nwarp)>>>(wq4k, ws[rk], N, K);
     }
 
-    // one forward over m rows at absolute positions [p0, p0+m); leaves the final normed hidden in xn.
+    // ---------------------------------------------------------------- TP collectives (host side)
+    // All-reduce of the o_proj / ffn_down partials, fused with the residual add and the post-norm
+    // (Glimmer: x = resid + norm(sublayer(x))). Transport: cudaMemcpyPeerAsync moves each card's
+    // partial into the peer's receive buffer (DMA over P2P, no device-side spinning -- robust),
+    // the host syncs both cards, then each card reduces locally. Arithmetic: v = own + peer (fp32
+    // commutative -> identical on both ranks), xb = bf16(v), xn = bf16(rmsnorm(xb) * w),
+    // resid += xn. ngpu == 1 runs the v1 local chain. (The first attempt used a device-side
+    // flag/cons P2P protocol; it raced under the engine's launch pattern -- replaced by DMA.)
+    // partial: [m][H] fp32 (decode m==1 path) or bf16 (prefill/batch path); the peer copy moves
+    // the same bytes, so both ranks reduce identical values.
+    // All-reduce fused with the residual add and the post-norm (Glimmer: x = resid + norm(sub(x))),
+    // asynchronous over P2P (k_ar_fused: SM-store the partial into the peer's recv, flag/cons words
+    // sync the two generations; no host-side全同步). The host issues the two ranks' collectives of
+    // one stage in lock-step (forward's stage-interleaved layer body), so ar_idx stays identical
+    // across ranks. Arithmetic: v = own + peer (fp32 commutative -> identical on both ranks),
+    // xb = bf16(v), xn = bf16(rmsnorm(xb) * w), resid += xn. ngpu == 1 runs the v1 local chain.
+    void ar_launch(int rk, bool fp32, int m, bf16* resid_buf, const void* partial, const bf16* norm_w, float eps,
+                   bf16* xn_buf) {
+        if (!tp_on) {  // single card: plain local chain (identical arithmetic to v1)
+            CU(cudaSetDevice(devs[rk]));
+            if (fp32) {
+                k_pack_f32_bf16<<<(m * H + 255) / 256, 256>>>((const float*)partial, oproj[rk], m * H);
+                k_rmsnorm<true><<<m, 256>>>(oproj[rk], norm_w, xn_buf, H, eps);
+                k_add_resid<<<(int)(((long long)m * H + 255) / 256), 256>>>(resid_buf, xn_buf, (long long)m * H);
+            } else {
+                k_rmsnorm<true><<<m, 256>>>((const bf16*)partial, norm_w, xn_buf, H, eps);
+                k_add_resid<<<(int)(((long long)m * H + 255) / 256), 256>>>(resid_buf, xn_buf, (long long)m * H);
+            }
+            return;
+        }
+        // (the three-phase form below: ar_copy / ar_sync_events / ar_reduce)
+    }
+    // phase 1: my partial -> the peer's recv on my AR stream, then record my event
+    void ar_copy(int rk, bool fp32, int m, const void* partial) {
+        if (!tp_on) return;
+        const int pj = 1 - rk;
+        const size_t bytes = fp32 ? (size_t)m * H * 4 : (size_t)m * H * 2;
+        const unsigned idx = ar_idx[rk]++;
+        const int parity = idx & 1;
+        CU(cudaSetDevice(devs[rk]));
+        // default stream: ordered after the stage-2 GEMM that produced `partial` (the AR stream
+        // would not see it)
+        CU(cudaMemcpyPeerAsync(ar_recv[pj], devs[pj], partial, devs[rk], bytes, nullptr));
+    }
+    // phase 2: each rank's AR stream waits for the PEER's copy event of this parity (cross-device
+    // event wait: syncs only the copy, not the whole device, so compute overlaps across ranks)
+    void ar_sync_events() {
+        if (!tp_on) return;
+        // The copies run on the default streams (ordered after each rank's partial GEMM); sync both
+        // cards so every rank's recv buffer holds the peer's rows before any reduce reads it.
+        // (Cross-device event waits proved unreliable on this 4090 + peer-access-patch box; the
+        // full-device sync is the price of correctness here, and its overhead is measured/reported.)
+        for (int rk = 0; rk < ngpu; rk++) {
+            CU(cudaSetDevice(devs[rk]));
+            CU(cudaDeviceSynchronize());
+        }
+    }
+    // phase 3: local reduce on the DEFAULT stream. The default stream already waits for the peer's
+    // copy (ar_sync_events put that wait on it), and the following FFN kernels are on the same
+    // stream, so they are ordered after the reduce -- no extra sync needed.
+    void ar_reduce(int rk, bool fp32, int m, bf16* resid_buf, const void* partial, const bf16* norm_w, float eps,
+                   bf16* xn_buf) {
+        if (!tp_on) {  // single card: plain local chain (identical arithmetic to v1)
+            CU(cudaSetDevice(devs[rk]));
+            if (fp32) {
+                k_pack_f32_bf16<<<(m * H + 255) / 256, 256>>>((const float*)partial, oproj[rk], m * H);
+                k_rmsnorm<true><<<m, 256>>>(oproj[rk], norm_w, xn_buf, H, eps);
+                k_add_resid<<<(int)(((long long)m * H + 255) / 256), 256>>>(resid_buf, xn_buf, (long long)m * H);
+            } else {
+                k_rmsnorm<true><<<m, 256>>>((const bf16*)partial, norm_w, xn_buf, H, eps);
+                k_add_resid<<<(int)(((long long)m * H + 255) / 256), 256>>>(resid_buf, xn_buf, (long long)m * H);
+            }
+            return;
+        }
+        CU(cudaSetDevice(devs[rk]));
+        if (fp32)
+            k_ar_reduce<true><<<std::min(m, 64), 256, H * 4>>>(resid_buf, (const char*)partial,
+                                                               (const char*)ar_recv[rk], m, H, norm_w, eps, xn_buf);
+        else
+            k_ar_reduce<false><<<std::min(m, 64), 256, H * 4>>>(resid_buf, (const char*)partial,
+                                                                (const char*)ar_recv[rk], m, H, norm_w, eps, xn_buf);
+    }
+
+    // one forward over m rows at absolute positions [p0, p0+m); leaves the final normed hidden in
+    // xn (both ranks). Layer bodies are issued rank-by-rank (rank 0's whole layer, then rank 1's)
+    // so each card's launch queue stays shallow while the two cards overlap on the same layer.
     void forward(int m, int p0) {
         const float kq_scale = 1.0f / sqrtf((float)HD);
         static const int trace = getenv("GLIMMER_TRACE") ? atoi(getenv("GLIMMER_TRACE")) : 0;
-        CU(cudaMemcpy(resid, emb_rows, (size_t)m * H * 2, cudaMemcpyDeviceToDevice));
-        if (getenv("GLIMMER_NANCHK")) {
-            std::vector<bf16> hr((size_t)m * H);
-            cudaMemcpy(hr.data(), resid, (size_t)m * H * 2, cudaMemcpyDeviceToHost);
-            int nan = 0;
-            float mx = -1e30f;
-            for (size_t i = 0; i < hr.size(); i++) {
-                float v;
-                uint16_t hu;
-                memcpy(&hu, &hr[i], 2);
-                uint32_t uu = (uint32_t)hu << 16;
-                memcpy(&v, &uu, 4);
-                if (std::isnan(v)) nan++;
-                if (v > mx) mx = v;
-            }
-            printf("fwd entry resid: nan=%d max=%.4f\n", nan, mx);
+        for (int rk = 0; rk < ngpu; rk++) {
+            CU(cudaSetDevice(devs[rk]));
+            CU(cudaMemcpy(resid[rk], emb_rows[rk], (size_t)m * H * 2, cudaMemcpyDeviceToDevice));
+            k_rmsnorm<false><<<m, 256>>>(resid[rk], nullptr, xn[rk], H, EPS);  // embd norm: weightless
+            CU(cudaMemcpy(resid[rk], xn[rk], (size_t)m * H * 2, cudaMemcpyDeviceToDevice));
         }
-        k_rmsnorm<false><<<m, 256>>>(resid, nullptr, xn, H, EPS);  // embd norm: weightless
-        // the residual stream starts at the embd-normed embedding (llama.cpp: inpL = norm(embd));
-        // resid must hold it, not the raw embedding
-        CU(cudaMemcpy(resid, xn, (size_t)m * H * 2, cudaMemcpyDeviceToDevice));
-        if (getenv("GLIMMER_DUMP_XN")) {
-            static FILE* xf = nullptr;
-            if (!xf) xf = fopen(getenv("GLIMMER_DUMP_XN"), "wb");
-            if (xf) {
-                std::vector<bf16> hx((size_t)m * H);
-                cudaMemcpy(hx.data(), xn, (size_t)m * H * 2, cudaMemcpyDeviceToHost);
-                fwrite(hx.data(), 2, hx.size(), xf);
-            }
-        }
-        if (trace) CU(cudaDeviceSynchronize());
         for (int l = 0; l < NL; l++) {
-            if (trace) {
-                printf("fwd l=%d m=%d p0=%d\n", l, m, p0);
-                fflush(stdout);
-                CU(cudaDeviceSynchronize());
-            }
-            LayerW& L = layers[l];
-            const bool local = (l % GLOBAL_EVERY) != GLOBAL_EVERY - 1;  // l % 4 != 3 -> sliding RoPE layer
-            // KV region bases (slot stride = cap*KV_ROW); k_kv_write_slot indexes by slot_dev per row
-            bf16* kvk = kv + (size_t)l * 2 * slots * cap * KV_ROW;
-            bf16* kvv = kvk + (size_t)slots * cap * KV_ROW;
-            // pre-attn norm
-            k_rmsnorm<true><<<m, 256>>>(xn, L.attn_norm, cur, H, EPS);
-            if (l == 0 && getenv("GLIMMER_DUMP_CUR")) {
-                static FILE* cf = nullptr;
-                if (!cf) cf = fopen(getenv("GLIMMER_DUMP_CUR"), "wb");
-                if (cf) {
-                    std::vector<bf16> hc((size_t)m * H);
-                    cudaMemcpy(hc.data(), cur, (size_t)m * H * 2, cudaMemcpyDeviceToHost);
-                    fwrite(hc.data(), 2, hc.size(), cf);
+            const bool local = (l % GLOBAL_EVERY) != GLOBAL_EVERY - 1;
+            // ---- stage 1: both ranks run the attention up to the gated output (no collective)
+            for (int rk = 0; rk < ngpu; rk++) {
+                CU(cudaSetDevice(devs[rk]));
+                LayerW& L = LW[rk][l];
+                bf16* kvk = kv[rk] + (size_t)l * 2 * slots * cap * KV_ROW;
+                bf16* kvv = kvk + (size_t)slots * cap * KV_ROW;
+                if (trace && rk == 0) {
+                    printf("fwd l=%d m=%d p0=%d\n", l, m, p0);
+                    CU(cudaDeviceSynchronize());
                 }
-            }
-            if (trace && m == 1) { CU(cudaDeviceSynchronize()); printf("  l%d norm\n", l), fflush(stdout); }
-            // qkv
-            if (m == 1) {
-                k_gemv_q4k<1><<<QD, dim3(32, 8)>>>(L.q, cur, tmpf, QD, H);
-                k_gemv_q4k<1><<<KD, dim3(32, 8)>>>(L.k, cur, tmpf + QD, KD, H);
-                k_gemv_q4k<1><<<KD, dim3(32, 8)>>>(L.v, cur, tmpf + QD + KD, KD, H);
-                k_pack_f32_bf16<<<(PSTRIDE + 255) / 256, 256>>>(tmpf, proj, PSTRIDE);
-            if (trace && m == 1) { CU(cudaDeviceSynchronize()); printf("  l%d pack\n", l), fflush(stdout); }
-            } else {
-                deq_to_ws(L.q, QD, H);
-                gemm(ws, QD, H, cur, m, proj, PSTRIDE);
-                deq_to_ws(L.k, KD, H);
-                gemm(ws, KD, H, cur, m, proj + QD, PSTRIDE);
-                deq_to_ws(L.v, KD, H);
-                gemm(ws, KD, H, cur, m, proj + QD + KD, PSTRIDE);
-            }
-            if (l == 0 && getenv("GLIMMER_DUMP_PROJ")) {
-                static FILE* pf = nullptr;
-                if (!pf) pf = fopen(getenv("GLIMMER_DUMP_PROJ"), "wb");
-                if (pf) {
-                    std::vector<bf16> hp((size_t)m * PSTRIDE);
-                    cudaMemcpy(hp.data(), proj, (size_t)m * PSTRIDE * 2, cudaMemcpyDeviceToHost);
-                    fwrite(hp.data(), 2, hp.size(), pf);
+                k_rmsnorm<true><<<m, 256>>>(resid[rk], L.attn_norm, cur[rk], H, EPS);
+                if (m == 1) {
+                    k_gemv_q4k<1><<<QD_loc, dim3(32, 8)>>>(L.q, cur[rk], tmpf[rk], QD_loc, H);
+                    k_gemv_q4k<1><<<KD, dim3(32, 8)>>>(L.k, cur[rk], tmpf[rk] + QD_loc, KD, H);
+                    k_gemv_q4k<1><<<KD, dim3(32, 8)>>>(L.v, cur[rk], tmpf[rk] + QD_loc + KD, KD, H);
+                    k_pack_f32_bf16<<<(pstride + 255) / 256, 256>>>(tmpf[rk], proj[rk], pstride);
+                } else {
+                    deq_to_ws(rk, L.q, QD_loc, H);
+                    gemm(rk, ws[rk], QD_loc, H, cur[rk], m, proj[rk], pstride);
+                    deq_to_ws(rk, L.k, KD, H);
+                    gemm(rk, ws[rk], KD, H, cur[rk], m, proj[rk] + QD_loc, pstride);
+                    deq_to_ws(rk, L.v, KD, H);
+                    gemm(rk, ws[rk], KD, H, cur[rk], m, proj[rk] + QD_loc + KD, pstride);
                 }
-            }
-            // QK-norm + RoPE (local layers) on the packed row layout
-            k_qknorm_strided<<<dim3(QD / 128 + 2, m), 32>>>(proj, L.q_norm, QD / 128, L.k_norm, 2, PSTRIDE, EPS);
-            if (trace && m == 1) { CU(cudaDeviceSynchronize()); printf("  l%d qknorm\n", l), fflush(stdout); }
-            if (l == 0 && getenv("GLIMMER_DUMP_QKN")) {
-                static FILE* qf = nullptr;
-                if (!qf) qf = fopen(getenv("GLIMMER_DUMP_QKN"), "wb");
-                if (qf) {
-                    std::vector<bf16> hq((size_t)m * PSTRIDE);
-                    cudaMemcpy(hq.data(), proj, (size_t)m * PSTRIDE * 2, cudaMemcpyDeviceToHost);
-                    fwrite(hq.data(), 2, hq.size(), qf);
-                }
-            }
-            if (local)
-                k_rope_strided<<<dim3(QD / 128 + 2, m), 64>>>(proj, pos_dev, QD / 128, 2, PSTRIDE, ROPE_THETA);
-            if (trace && m == 1) { CU(cudaDeviceSynchronize()); printf("  l%d rope\n", l), fflush(stdout); }
-            // KV rows at absolute positions
-            k_kv_write_slot<<<m, 128>>>(proj, kvk, kvv, slot_dev, QD, PSTRIDE, pos_dev, cap);
-            if (trace && m == 1) { CU(cudaDeviceSynchronize()); printf("  l%d kvw\n", l), fflush(stdout); }
-            if (l == 0 && getenv("GLIMMER_DUMP_KV")) {
-                static FILE* kf = nullptr;
-                if (!kf) kf = fopen(getenv("GLIMMER_DUMP_KV"), "wb");
-                if (kf) {
-                    std::vector<bf16> hk((size_t)m * 256), hv((size_t)m * 256);
-                    cudaMemcpy(hk.data(), kvk, (size_t)m * 256 * 2, cudaMemcpyDeviceToHost);
-                    cudaMemcpy(hv.data(), kvv, (size_t)m * 256 * 2, cudaMemcpyDeviceToHost);
-                    fwrite(hk.data(), 2, hk.size(), kf);
-                    fwrite(hv.data(), 2, hv.size(), kf);
-                }
-            }
-            // attention -> act ([m][32][128] bf16)
-            if (m == 1) {
-                const int n = pos + 1;
-                const int lo = local ? std::max(0, n - WIN) : 0;
-                if (trace) {
-                    printf("  l%d attn n=%d lo=%d local=%d\n", l, n, lo, (int)local);
-                    fflush(stdout);
-                }
+                k_qknorm_strided<<<dim3(QD_loc / 128 + 2, m), 32>>>(proj[rk], L.q_norm, NH_loc, L.k_norm, 2, pstride,
+                                                                     EPS);
                 if (local)
-                    k_attn_dec<true><<<NH, 256>>>(proj, kvk, kvv, act, n, lo, kq_scale);
-                else
-                    k_attn_dec<false><<<NH, 256>>>(proj, kvk, kvv, act, n, 0, kq_scale);
-            } else {
-                if (local)
-                    k_attn_pf<true><<<dim3(NH, m), 256>>>(proj, kvk, kvv, act, p0, PSTRIDE, kq_scale);
-                else
-                    k_attn_pf<false><<<dim3(NH, m), 256>>>(proj, kvk, kvv, act, p0, PSTRIDE, kq_scale);
-            }
-            if (l == 0 && getenv("GLIMMER_DUMP_ACT")) {
-                static FILE* af = nullptr;
-                if (!af) af = fopen(getenv("GLIMMER_DUMP_ACT"), "wb");
-                if (af) {
-                    std::vector<bf16> ha((size_t)m * QD);
-                    cudaMemcpy(ha.data(), act, (size_t)m * QD * 2, cudaMemcpyDeviceToHost);
-                    fwrite(ha.data(), 2, ha.size(), af);
+                    k_rope_strided<<<dim3(QD_loc / 128 + 2, m), 64>>>(proj[rk], pos_dev[rk], NH_loc, 2, pstride,
+                                                                      ROPE_THETA);
+                k_kv_write_slot<<<m, 128>>>(proj[rk], kvk, kvv, slot_dev[rk], QD_loc, pstride, pos_dev[rk], cap);
+                if (m == 1) {
+                    const int n = pos + 1;
+                    const int lo = local ? std::max(0, n - WIN) : 0;
+                    if (local)
+                        k_attn_dec<true><<<NH_loc, 256>>>(proj[rk], kvk, kvv, act[rk], n, lo, kq_scale, rk * NH_loc,
+                                                          NH_loc * 128);
+                    else
+                        k_attn_dec<false><<<NH_loc, 256>>>(proj[rk], kvk, kvv, act[rk], n, 0, kq_scale, rk * NH_loc,
+                                                           NH_loc * 128);
+                } else {
+                    if (local)
+                        k_attn_pf<true><<<dim3(NH_loc, m), 256>>>(proj[rk], kvk, kvv, act[rk], p0, pstride, kq_scale,
+                                                                  rk * NH_loc, NH_loc * 128);
+                    else
+                        k_attn_pf<false><<<dim3(NH_loc, m), 256>>>(proj[rk], kvk, kvv, act[rk], p0, pstride, kq_scale,
+                                                                   rk * NH_loc, NH_loc * 128);
+                }
+                if (m == 1) {
+                    k_gemv_q4k<1><<<QD_loc, dim3(32, 8)>>>(L.gate, cur[rk], tmpf[rk], QD_loc, H);
+                    k_sigmoid_mul_pack<<<(m * QD_loc + 255) / 256, 256>>>(tmpf[rk], act[rk], gated[rk], m * QD_loc);
+                } else {
+                    deq_to_ws(rk, L.gate, QD_loc, H);
+                    gemm(rk, ws[rk], QD_loc, H, cur[rk], m, gated[rk], QD_loc);
+                    k_sigmoid_mul_bf16<<<(int)(((long long)m * QD_loc + 255) / 256), 256>>>(gated[rk], act[rk],
+                                                                                             gated[rk],
+                                                                                             (long long)m * QD_loc);
                 }
             }
-            // gate: sigmoid(cur @ Wgate^T) * attn_out -> gated
-            if (m == 1) {
-                k_gemv_q4k<1><<<QD, dim3(32, 8)>>>(L.gate, cur, tmpf, QD, H);
-                k_sigmoid_mul_pack<<<(QD + 255) / 256, 256>>>(tmpf, act, gated, QD);
-            if (trace && m == 1) { CU(cudaDeviceSynchronize()); printf("  l%d gate\n", l), fflush(stdout); }
-            } else {
-                deq_to_ws(L.gate, QD, H);
-                gemm(ws, QD, H, cur, m, gated, QD);  // gate logits (bf16)
-                k_sigmoid_mul_bf16<<<(int)(((long long)m * QD + 255) / 256), 256>>>(gated, act, gated,
-                                                                                    (long long)m * QD);
-            }
-            if (l == 0 && getenv("GLIMMER_DUMP_GATE")) {
-                static FILE* gf = nullptr;
-                if (!gf) gf = fopen(getenv("GLIMMER_DUMP_GATE"), "wb");
-                if (gf) {
-                    std::vector<bf16> hg((size_t)m * QD);
-                    cudaMemcpy(hg.data(), gated, (size_t)m * QD * 2, cudaMemcpyDeviceToHost);
-                    fwrite(hg.data(), 2, hg.size(), gf);
+            // ---- stage 2: both ranks compute the o_proj partial (column-split); no collective yet
+            for (int rk = 0; rk < ngpu; rk++) {
+                CU(cudaSetDevice(devs[rk]));
+                LayerW& L = LW[rk][l];
+                if (m == 1) {
+                    k_gemv_q4k<1><<<H, dim3(32, 8)>>>(L.o, gated[rk], ar_part[rk], H, QD_loc);
+                } else {
+                    deq_to_ws(rk, L.o, H, QD_loc);
+                    gemm(rk, ws[rk], H, QD_loc, gated[rk], m, oproj[rk], H);
                 }
             }
-            // o_proj -> oproj [m][H]
-            if (m == 1) {
-                k_gemv_q4k<1><<<H, dim3(32, 8)>>>(L.o, gated, tmpf, H, QD);
-                k_pack_f32_bf16<<<(H + 255) / 256, 256>>>(tmpf, oproj, H);
-            } else {
-                deq_to_ws(L.o, H, QD);
-            if (trace && m == 1) { CU(cudaDeviceSynchronize()); printf("  l%d oproj\n", l), fflush(stdout); }
-                gemm(ws, H, QD, gated, m, oproj, H);
-            }
-            if (l == 0 && getenv("GLIMMER_DUMP_OPROJ")) {
-                static FILE* of = nullptr;
-                if (!of) of = fopen(getenv("GLIMMER_DUMP_OPROJ"), "wb");
-                if (of) {
-                    std::vector<bf16> ho((size_t)m * H);
-                    cudaMemcpy(ho.data(), oproj, (size_t)m * H * 2, cudaMemcpyDeviceToHost);
-                    fwrite(ho.data(), 2, ho.size(), of);
+            // ---- stage 3: all-reduce the o_proj partials (copy -> cross-card event -> reduce)
+            for (int rk = 0; rk < ngpu; rk++)
+                ar_copy(rk, m == 1, m, m == 1 ? (const void*)ar_part[rk] : (const void*)oproj[rk]);
+            ar_sync_events();
+            for (int rk = 0; rk < ngpu; rk++)
+                ar_reduce(rk, m == 1, m, resid[rk], m == 1 ? (const void*)ar_part[rk] : (const void*)oproj[rk],
+                          LW[rk][l].post_attn, POST_EPS, xn[rk]);
+            // ---- stage 4: both ranks run the FFN up to the ffn_down partial; no collective yet
+            for (int rk = 0; rk < ngpu; rk++) {
+                CU(cudaSetDevice(devs[rk]));
+                LayerW& L = LW[rk][l];
+                k_rmsnorm<true><<<m, 256>>>(resid[rk], L.ffn_norm, cur[rk], H, EPS);
+                if (m == 1) {
+                    k_gemv_q4k<1><<<I_loc, dim3(32, 8)>>>(L.fg, cur[rk], tmpf[rk], I_loc, H);
+                    k_gemv_q4k<1><<<I_loc, dim3(32, 8)>>>(L.fu, cur[rk], tmpf[rk] + I_loc, I_loc, H);
+                    k_silu_pack<<<(m * I_loc + 255) / 256, 256>>>(tmpf[rk], tmpf[rk] + I_loc, act[rk], m * I_loc);
+                    k_gemv_q4k<1><<<H, dim3(32, 8)>>>(L.fd, act[rk], ar_part[rk], H, I_loc);
+                } else {
+                    deq_to_ws(rk, L.fg, I_loc, H);
+                    gemm(rk, ws[rk], I_loc, H, cur[rk], m, act[rk], I_loc);
+                    deq_to_ws(rk, L.fu, I_loc, H);
+                    gemm(rk, ws[rk], I_loc, H, cur[rk], m, ubuf[rk], I_loc);
+                    k_silu_mul<<<(int)(((long long)m * I_loc + 255) / 256), 256>>>(act[rk], ubuf[rk], act[rk],
+                                                                                   (long long)m * I_loc);
+                    deq_to_ws(rk, L.fd, H, I_loc);
+                    gemm(rk, ws[rk], H, I_loc, act[rk], m, oproj[rk], H);
                 }
             }
-            // post-attn norm + residual
-            k_rmsnorm<true><<<m, 256>>>(oproj, L.post_attn, xn, H, POST_EPS);
-            k_add_resid<<<(int)(((long long)m * H + 255) / 256), 256>>>(resid, xn, (long long)m * H);
-            // FFN
-            k_rmsnorm<true><<<m, 256>>>(resid, L.ffn_norm, cur, H, EPS);
-            if (m == 1) {
-                k_gemv_q4k<1><<<I, dim3(32, 8)>>>(L.fg, cur, tmpf, I, H);
-                k_gemv_q4k<1><<<I, dim3(32, 8)>>>(L.fu, cur, tmpf + I, I, H);
-                k_silu_pack<<<(I + 255) / 256, 256>>>(tmpf, tmpf + I, act, I);
-            if (trace && m == 1) { CU(cudaDeviceSynchronize()); printf("  l%d silu\n", l), fflush(stdout); }
-            } else {
-                deq_to_ws(L.fg, I, H);
-                gemm(ws, I, H, cur, m, act, I);
-                deq_to_ws(L.fu, I, H);
-                gemm(ws, I, H, cur, m, ubuf, I);
-                k_silu_mul<<<(int)(((long long)m * I + 255) / 256), 256>>>(act, ubuf, act, (long long)m * I);
-            }
-            if (m == 1) {
-                k_gemv_q4k<1><<<H, dim3(32, 8)>>>(L.fd, act, tmpf, H, I);
-                k_pack_f32_bf16<<<(H + 255) / 256, 256>>>(tmpf, oproj, H);
-            } else {
-                deq_to_ws(L.fd, H, I);
-                gemm(ws, H, I, act, m, oproj, H);
-            }
-            // post-ffn norm + residual
-            k_rmsnorm<true><<<m, 256>>>(oproj, L.post_ffw, xn, H, POST_EPS);
-            k_add_resid<<<(int)(((long long)m * H + 255) / 256), 256>>>(resid, xn, (long long)m * H);
-            if (getenv("GLIMMER_DUMP_RESID")) {
-                static FILE* rf = nullptr;
-                if (!rf) rf = fopen(getenv("GLIMMER_DUMP_RESID"), "wb");
-                if (rf) {
-                    std::vector<bf16> hr((size_t)m * H);
-                    cudaMemcpy(hr.data(), resid, (size_t)m * H * 2, cudaMemcpyDeviceToHost);
-                    fwrite(hr.data(), 2, hr.size(), rf);
-                }
-            }
+            // ---- stage 5: all-reduce the ffn_down partials (post-ffw norm + residual)
+            for (int rk = 0; rk < ngpu; rk++)
+                ar_copy(rk, m == 1, m, m == 1 ? (const void*)ar_part[rk] : (const void*)oproj[rk]);
+            ar_sync_events();
+            for (int rk = 0; rk < ngpu; rk++)
+                ar_reduce(rk, m == 1, m, resid[rk], m == 1 ? (const void*)ar_part[rk] : (const void*)oproj[rk],
+                          LW[rk][l].post_ffw, POST_EPS, xn[rk]);
             if (getenv("GLIMMER_LAYERCHK")) {
+                CU(cudaSetDevice(devs[0]));
                 std::vector<bf16> hr((size_t)m * H);
-                cudaMemcpy(hr.data(), resid, (size_t)m * H * 2, cudaMemcpyDeviceToHost);
+                cudaMemcpy(hr.data(), resid[0], (size_t)m * H * 2, cudaMemcpyDeviceToHost);
                 int nan = 0;
                 float mx = -1e30f, amx = 0.f;
                 for (size_t i = 0; i < hr.size(); i++) {
@@ -498,111 +558,177 @@ struct Engine::Impl {
                 }
                 printf("layer %d resid: nan=%d max=%.4f absmax=%.4f\n", l, nan, mx, amx);
             }
-            CU(cudaMemcpy(xn, resid, (size_t)m * H * 2, cudaMemcpyDeviceToDevice));
         }
-        if (getenv("GLIMMER_NANCHK")) {
-            // final norm: dump resid row 0 and out_norm, then the result
-            std::vector<bf16> hr(H), hn(H), hx(H);
-            cudaMemcpy(hr.data(), resid, H * 2, cudaMemcpyDeviceToHost);
-            cudaMemcpy(hn.data(), out_norm, H * 2, cudaMemcpyDeviceToHost);
-            k_rmsnorm<true><<<1, 256>>>(resid, out_norm, xn, H, EPS);
-            cudaMemcpy(hx.data(), xn, H * 2, cudaMemcpyDeviceToHost);
-            auto f = [](bf16 b) {
-                uint16_t hu;
-                memcpy(&hu, &b, 2);
-                uint32_t uu = (uint32_t)hu << 16;
-                float v;
-                memcpy(&v, &uu, 4);
-                return v;
-            };
-            printf("final: resid0=%.4f norm0=%.4f xn0=%.4f | resid1=%.4f norm1=%.4f xn1=%.4f\n",
-                   f(hr[0]), f(hn[0]), f(hx[0]), f(hr[1]), f(hn[1]), f(hx[1]));
-            int nzn = 0;
-            for (int i = 0; i < H; i++)
-                if (f(hx[i]) != 0.f) nzn++;
-            printf("final xn nonzero: %d / %d\n", nzn, H);
+        for (int rk = 0; rk < ngpu; rk++) {
+            CU(cudaSetDevice(devs[rk]));
+            k_rmsnorm<true><<<m, 256>>>(resid[rk], out_norm[rk], xn[rk], H, EPS);  // final norm
+            if (getenv("GLIMMER_DUMP_XFINAL")) {
+                char path[128];
+                snprintf(path, sizeof path, "%s_xf_r%d.bin", getenv("GLIMMER_DUMP_XFINAL"), rk);
+                FILE* cf = fopen(path, "wb");
+                if (cf) {
+                    std::vector<bf16> hx((size_t)m * H);
+                    cudaMemcpy(hx.data(), xn[rk], (size_t)m * H * 2, cudaMemcpyDeviceToHost);
+                    fwrite(hx.data(), 2, hx.size(), cf);
+                    fclose(cf);
+                }
+            }
         }
-        k_rmsnorm<true><<<m, 256>>>(resid, out_norm, xn, H, EPS);  // final norm
     }
 
     // ---------------------------------------------------------------- batch decode forward
-    // m rows, row r belongs to slot_dev[r] at position pos_dev[r] (caller-prepared). GEMV <8> writes
-    // the interleaved q/k/v layout directly; attention is per-slot (k_attn_dec_slot). Leaves the
-    // final normed hidden in xn [m][H]; the caller runs the batch head + sampling.
+    // m rows, row r belongs to slot_dev[r] at position pos_dev[r] (caller-prepared). Same TP
+    // structure as forward(); per-slot attention extents come from npos_dev / los_dev.
     void forward_batch(int m) {
         const float kq_scale = 1.0f / sqrtf((float)HD);
-        CU(cudaMemcpy(resid, emb_rows, (size_t)m * H * 2, cudaMemcpyDeviceToDevice));
-        k_rmsnorm<false><<<m, 256>>>(resid, nullptr, xn, H, EPS);  // embd norm: weightless
-        CU(cudaMemcpy(resid, xn, (size_t)m * H * 2, cudaMemcpyDeviceToDevice));
-        // per-slot attention extents
+        for (int rk = 0; rk < ngpu; rk++) {
+            CU(cudaSetDevice(devs[rk]));
+            CU(cudaMemcpy(resid[rk], emb_rows[rk], (size_t)m * H * 2, cudaMemcpyDeviceToDevice));
+            k_rmsnorm<false><<<m, 256>>>(resid[rk], nullptr, xn[rk], H, EPS);
+            CU(cudaMemcpy(resid[rk], xn[rk], (size_t)m * H * 2, cudaMemcpyDeviceToDevice));
+        }
         for (int s = 0; s < slots; s++) {
             npos_h[s] = slot_pos[s] + 1;
             los_h[s] = std::max(0, npos_h[s] - WIN);
         }
-        CU(cudaMemcpy(npos_dev, npos_h.data(), slots * 4, cudaMemcpyHostToDevice));
-        CU(cudaMemcpy(los_dev, los_h.data(), slots * 4, cudaMemcpyHostToDevice));
-        for (int l = 0; l < NL; l++) {
-            LayerW& L = layers[l];
-            const bool local = (l % GLOBAL_EVERY) != GLOBAL_EVERY - 1;
-            bf16* kvk = kv + (size_t)l * 2 * slots * cap * KV_ROW;
-            bf16* kvv = kvk + (size_t)slots * cap * KV_ROW;  // V region of layer l
-            k_rmsnorm<true><<<m, 256>>>(xn, L.attn_norm, cur, H, EPS);
-            // qkv: GEMV <8> straight into the packed proj [m][PSTRIDE]
-            k_gemv_q4k<8, bf16><<<QD, dim3(32, 8)>>>(L.q, cur, proj, QD, H, PSTRIDE, m);
-            k_gemv_q4k<8, bf16><<<KD, dim3(32, 8)>>>(L.k, cur, proj + QD, KD, H, PSTRIDE, m);
-            k_gemv_q4k<8, bf16><<<KD, dim3(32, 8)>>>(L.v, cur, proj + QD + KD, KD, H, PSTRIDE, m);
-            k_qknorm_strided<<<dim3(QD / 128 + 2, m), 32>>>(proj, L.q_norm, QD / 128, L.k_norm, 2, PSTRIDE, EPS);
-            if (local)
-                k_rope_strided<<<dim3(QD / 128 + 2, m), 64>>>(proj, pos_dev, QD / 128, 2, PSTRIDE, ROPE_THETA);
-            k_kv_write_slot<<<m, 128>>>(proj, kvk, kvv, slot_dev, QD, PSTRIDE, pos_dev, cap);
-            // attention per-slot -> act [m][QD]
-            if (local)
-                k_attn_dec_slot<true><<<dim3(NH, m), 256>>>(proj, kvk, kvv, act, npos_dev, los_dev, cap, PSTRIDE,
-                                                            kq_scale);
-            else
-                k_attn_dec_slot<false><<<dim3(NH, m), 256>>>(proj, kvk, kvv, act, npos_dev, los_dev, cap, PSTRIDE,
-                                                             kq_scale);
-            // gate: sigmoid(cur @ Wgate^T) * attn_out
-            k_gemv_q4k<8, bf16><<<QD, dim3(32, 8)>>>(L.gate, cur, (bf16*)tmpf, QD, H, QD, m);
-            k_sigmoid_mul_pack<<<(m * QD + 255) / 256, 256>>>(tmpf, act, gated, m * QD);
-            // o_proj -> oproj [m][H]
-            k_gemv_q4k<8, bf16><<<H, dim3(32, 8)>>>(L.o, gated, oproj, H, QD, H, m);
-            // post-attn norm + residual
-            k_rmsnorm<true><<<m, 256>>>(oproj, L.post_attn, xn, H, POST_EPS);
-            k_add_resid<<<(int)(((long long)m * H + 255) / 256), 256>>>(resid, xn, (long long)m * H);
-            // FFN
-            k_rmsnorm<true><<<m, 256>>>(resid, L.ffn_norm, cur, H, EPS);
-            k_gemv_q4k<8, bf16><<<I, dim3(32, 8)>>>(L.fg, cur, (bf16*)tmpf, I, H, I, m);
-            k_gemv_q4k<8, bf16><<<I, dim3(32, 8)>>>(L.fu, cur, (bf16*)(tmpf + (size_t)8 * I), I, H, I, m);
-            k_silu_mul<<<(int)(((long long)m * I + 255) / 256), 256>>>((bf16*)tmpf, (bf16*)(tmpf + (size_t)8 * I), act, (long long)m * I);
-            k_gemv_q4k<8, bf16><<<H, dim3(32, 8)>>>(L.fd, act, oproj, H, I, H, m);
-            // post-ffn norm + residual
-            k_rmsnorm<true><<<m, 256>>>(oproj, L.post_ffw, xn, H, POST_EPS);
-            k_add_resid<<<(int)(((long long)m * H + 255) / 256), 256>>>(resid, xn, (long long)m * H);
-            CU(cudaMemcpy(xn, resid, (size_t)m * H * 2, cudaMemcpyDeviceToDevice));
+        for (int rk = 0; rk < ngpu; rk++) {
+            CU(cudaSetDevice(devs[rk]));
+            CU(cudaMemcpy(npos_dev[rk], npos_h.data(), slots * 4, cudaMemcpyHostToDevice));
+            CU(cudaMemcpy(los_dev[rk], los_h.data(), slots * 4, cudaMemcpyHostToDevice));
         }
-        k_rmsnorm<true><<<m, 256>>>(resid, out_norm, xn, H, EPS);  // final norm
+        for (int l = 0; l < NL; l++) {
+            const bool local = (l % GLOBAL_EVERY) != GLOBAL_EVERY - 1;
+            // ---- stage 1: both ranks run the attention up to the gated output
+            for (int rk = 0; rk < ngpu; rk++) {
+                CU(cudaSetDevice(devs[rk]));
+                LayerW& L = LW[rk][l];
+                bf16* kvk = kv[rk] + (size_t)l * 2 * slots * cap * KV_ROW;
+                bf16* kvv = kvk + (size_t)slots * cap * KV_ROW;
+                k_rmsnorm<true><<<m, 256>>>(resid[rk], L.attn_norm, cur[rk], H, EPS);
+                k_gemv_q4k<8, bf16><<<QD_loc, dim3(32, 8)>>>(L.q, cur[rk], proj[rk], QD_loc, H, pstride, m);
+                k_gemv_q4k<8, bf16><<<KD, dim3(32, 8)>>>(L.k, cur[rk], proj[rk] + QD_loc, KD, H, pstride, m);
+                k_gemv_q4k<8, bf16><<<KD, dim3(32, 8)>>>(L.v, cur[rk], proj[rk] + QD_loc + KD, KD, H, pstride, m);
+                k_qknorm_strided<<<dim3(QD_loc / 128 + 2, m), 32>>>(proj[rk], L.q_norm, NH_loc, L.k_norm, 2, pstride,
+                                                                     EPS);
+                if (local)
+                    k_rope_strided<<<dim3(QD_loc / 128 + 2, m), 64>>>(proj[rk], pos_dev[rk], NH_loc, 2, pstride,
+                                                                      ROPE_THETA);
+                k_kv_write_slot<<<m, 128>>>(proj[rk], kvk, kvv, slot_dev[rk], QD_loc, pstride, pos_dev[rk], cap);
+                if (local)
+                    k_attn_dec_slot<true><<<dim3(NH_loc, m), 256>>>(proj[rk], kvk, kvv, act[rk], npos_dev[rk],
+                                                                    los_dev[rk], cap, pstride, kq_scale, rk * NH_loc,
+                                                                    NH_loc * 128);
+                else
+                    k_attn_dec_slot<false><<<dim3(NH_loc, m), 256>>>(proj[rk], kvk, kvv, act[rk], npos_dev[rk],
+                                                                     los_dev[rk], cap, pstride, kq_scale, rk * NH_loc,
+                                                                     NH_loc * 128);
+                k_gemv_q4k<8, bf16><<<QD_loc, dim3(32, 8)>>>(L.gate, cur[rk], (bf16*)tmpf[rk], QD_loc, H, QD_loc, m);
+                k_sigmoid_mul_pack<<<(m * QD_loc + 255) / 256, 256>>>(tmpf[rk], act[rk], gated[rk], m * QD_loc);
+            }
+            // ---- stage 2: o_proj partials (both ranks), then all-reduce
+            for (int rk = 0; rk < ngpu; rk++) {
+                CU(cudaSetDevice(devs[rk]));
+                k_gemv_q4k<8, bf16><<<H, dim3(32, 8)>>>(LW[rk][l].o, gated[rk], oproj[rk], H, QD_loc, H, m);
+            }
+            for (int rk = 0; rk < ngpu; rk++) ar_copy(rk, false, m, oproj[rk]);
+            ar_sync_events();
+            for (int rk = 0; rk < ngpu; rk++)
+                ar_reduce(rk, false, m, resid[rk], oproj[rk], LW[rk][l].post_attn, POST_EPS, xn[rk]);
+            // ---- stage 3: FFN partials (both ranks), then all-reduce
+            for (int rk = 0; rk < ngpu; rk++) {
+                CU(cudaSetDevice(devs[rk]));
+                LayerW& L = LW[rk][l];
+                k_rmsnorm<true><<<m, 256>>>(resid[rk], L.ffn_norm, cur[rk], H, EPS);
+                k_gemv_q4k<8, bf16><<<I_loc, dim3(32, 8)>>>(L.fg, cur[rk], (bf16*)tmpf[rk], I_loc, H, I_loc, m);
+                k_gemv_q4k<8, bf16><<<I_loc, dim3(32, 8)>>>(L.fu, cur[rk], (bf16*)(tmpf[rk] + (size_t)8 * I_loc), I_loc,
+                                                            H, I_loc, m);
+                k_silu_mul<<<(int)(((long long)m * I_loc + 255) / 256), 256>>>((bf16*)tmpf[rk],
+                                                                                (bf16*)(tmpf[rk] + (size_t)8 * I_loc),
+                                                                                act[rk], (long long)m * I_loc);
+                k_gemv_q4k<8, bf16><<<H, dim3(32, 8)>>>(L.fd, act[rk], oproj[rk], H, I_loc, H, m);
+            }
+            for (int rk = 0; rk < ngpu; rk++) ar_copy(rk, false, m, oproj[rk]);
+            ar_sync_events();
+            for (int rk = 0; rk < ngpu; rk++)
+                ar_reduce(rk, false, m, resid[rk], oproj[rk], LW[rk][l].post_ffw, POST_EPS, xn[rk]);
+        }
+                for (int rk = 0; rk < ngpu; rk++) {
+            CU(cudaSetDevice(devs[rk]));
+            k_rmsnorm<true><<<m, 256>>>(resid[rk], out_norm[rk], xn[rk], H, EPS);
+        }
     }
 
-    // batch head: xn [m][H] -> logits_batch [m][VOCAB] (softcapped) -> greedy/sampled per row.
-    // Per-row GEMV<1> (the head is 202048 rows; m is small, and GEMV<8> would read past xn when
-    // m < 8). Weights are read m times, but the head is ~2.7 GB of the 15.7 GB total.
+    // batch head: xn [m][H] -> local half logits -> DMA all-gather -> softcap -> greedy/sampled.
+    // Each card copies its half into the peer's ag_recv (P2P DMA), syncs, then assembles the full
+    // [m][VOCAB] row locally as [my half | peer half]. Only rank 0's rows are sampled.
     void head_batch(int m, int* out) {
-        for (int r = 0; r < m; r++) {
-            k_gemv_q4k<1><<<VOCAB, dim3(32, 8)>>>(head, xn + (size_t)r * H,
-                                                  logits_batch + (size_t)r * VOCAB, VOCAB, H, VOCAB);
+        for (int rk = 0; rk < ngpu; rk++) {
+            CU(cudaSetDevice(devs[rk]));
+            // GEMV<1> per row: the head is V_loc rows; GEMV<8> would read past xn when m < 8
+            for (int r = 0; r < m; r++)
+                k_gemv_q4k<1><<<V_loc, dim3(32, 8)>>>(head[rk], xn[rk] + (size_t)r * H,
+                                                      logits_batch[rk] + (size_t)r * V_loc, V_loc, H, V_loc);
+            if (tp_on) {
+                const int pj = 1 - rk;
+                const size_t bytes = (size_t)m * V_loc * 4;
+                CU(cudaMemcpyPeerAsync(ag_recv[pj], devs[pj], logits_batch[rk], devs[rk], bytes, nullptr));
+                CU(cudaDeviceSynchronize());
+                // assemble [my half | peer half] into the full row buffer (rank-local)
+                if (rk == 0)  // only rank 0 assembles the shared full buffers (rank 1 would
+                    // overwrite them with the halves in reversed vocab order)
+                    k_ag_assemble<<<64, 256>>>(logits_batch[rk], (const float*)ag_recv[rk], logits_batch_full, m,
+                                               V_loc);
+            }
         }
-        k_softcap<<<(m * VOCAB + 255) / 256, 256>>>(logits_batch, m * VOCAB, LOGIT_SCALE, SOFTCAP);
+        CU(cudaSetDevice(devs[0]));
+        k_softcap<<<(m * VOCAB + 255) / 256, 256>>>(logits_batch_full, m * VOCAB, LOGIT_SCALE, SOFTCAP);
         std::vector<float> lg((size_t)m * VOCAB);
-        CU(cudaMemcpy(lg.data(), logits_batch, (size_t)m * VOCAB * 4, cudaMemcpyDeviceToHost));
+        CU(cudaMemcpy(lg.data(), logits_batch_full, (size_t)m * VOCAB * 4, cudaMemcpyDeviceToHost));
         for (int r = 0; r < m; r++) out[r] = sample_row(lg.data() + (size_t)r * VOCAB);
     }
 
-    // lm head on the last row of xn -> logits (softcapped) -> sampled token
+    // lm head on the last row of xn -> local half -> DMA all-gather -> softcap -> sampled token
     int head_sample() {
-        k_gemv_q4k<1><<<VOCAB, dim3(32, 8)>>>(head, xn, logits, VOCAB, H);
-        k_softcap<<<(VOCAB + 255) / 256, 256>>>(logits, VOCAB, LOGIT_SCALE, SOFTCAP);
-        CU(cudaMemcpy(logits_host.data(), logits, VOCAB * 4, cudaMemcpyDeviceToHost));
+        for (int rk = 0; rk < ngpu; rk++) {
+            CU(cudaSetDevice(devs[rk]));
+            k_gemv_q4k<1><<<V_loc, dim3(32, 8)>>>(head[rk], xn[rk], logits[rk], V_loc, H, V_loc);
+            if (tp_on) {
+                const int pj = 1 - rk;
+                const size_t bytes = (size_t)V_loc * 4;
+                CU(cudaMemcpyPeerAsync(ag_recv[pj], devs[pj], logits[rk], devs[rk], bytes, nullptr));
+                CU(cudaDeviceSynchronize());
+                if (rk == 0)
+                    k_ag_assemble<<<64, 256>>>(logits[rk], (const float*)ag_recv[rk], logits_full, 1, V_loc);
+            }
+        }
+        if (getenv("GLIMMER_DUMP_HEAD")) {
+            for (int rk = 0; rk < ngpu; rk++) {
+                CU(cudaSetDevice(devs[rk]));
+                char path[128];
+                snprintf(path, sizeof path, "%s_hl_r%d.bin", getenv("GLIMMER_DUMP_HEAD"), rk);
+                FILE* cf = fopen(path, "wb");
+                if (cf) {
+                    std::vector<float> hv((size_t)V_loc);
+                    cudaMemcpy(hv.data(), logits[rk], (size_t)V_loc * 4, cudaMemcpyDeviceToHost);
+                    fwrite(hv.data(), 4, hv.size(), cf);
+                    fclose(cf);
+                }
+            }
+            CU(cudaSetDevice(devs[0]));
+            char path[128];
+            snprintf(path, sizeof path, "%s_hfull.bin", getenv("GLIMMER_DUMP_HEAD"));
+            FILE* cf = fopen(path, "wb");
+            if (cf) {
+                std::vector<float> hv((size_t)VOCAB);
+                cudaMemcpy(hv.data(), logits_full, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost);
+                fwrite(hv.data(), 4, hv.size(), cf);
+                fclose(cf);
+            }
+        }
+        CU(cudaSetDevice(devs[0]));
+        const float* lg = tp_on ? logits_full : logits[0];
+        k_softcap<<<(VOCAB + 255) / 256, 256>>>(const_cast<float*>(lg), VOCAB, LOGIT_SCALE, SOFTCAP);
+        CU(cudaMemcpy(logits_host.data(), lg, VOCAB * 4, cudaMemcpyDeviceToHost));
         return sample_row(logits_host.data());
     }
 
@@ -658,8 +784,14 @@ struct Engine::Impl {
     }
 
     bool load_impl() {
-        CU(cudaSetDevice(dev));
-        CB(cublasCreate(&bl));
+        ngpu = (int)std::min<size_t>(cfg.devices.size(), NGMAX);
+        if (ngpu < 1) ngpu = 1;
+        QD_loc = QD / ngpu;
+        I_loc = I / ngpu;
+        V_loc = VOCAB / ngpu;
+        NH_loc = NH / ngpu;
+        pstride = QD_loc + 2 * KD;
+        tp_on = ngpu == 2;
         std::string err;
         std::string main_gguf = cfg.main_file;
         if (main_gguf.empty()) {
@@ -698,65 +830,116 @@ struct Engine::Impl {
             fprintf(stderr, "glimmer: dims mismatch\n");
             return false;
         }
-        emb = up_q4k(need("token_embd.weight"));
-        head = up_q4k(need("output.weight"));
-        out_norm = up_small(need("output_norm.weight"));
-        for (int l = 0; l < NL; l++) {
-            LayerW& L = layers[l];
-            const std::string p = "blk." + std::to_string(l) + ".";
-            L.q = up_q4k(need((p + "attn_q.weight").c_str()));
-            L.k = up_q4k(need((p + "attn_k.weight").c_str()));
-            L.v = up_q4k(need((p + "attn_v.weight").c_str()));
-            L.gate = up_q4k(need((p + "attn_gate.weight").c_str()));
-            L.o = up_q4k(need((p + "attn_output.weight").c_str()));
-            L.fg = up_q4k(need((p + "ffn_gate.weight").c_str()));
-            L.fu = up_q4k(need((p + "ffn_up.weight").c_str()));
-            L.fd = up_q4k(need((p + "ffn_down.weight").c_str()));
-            L.attn_norm = up_small(need((p + "attn_norm.weight").c_str()));
-            L.ffn_norm = up_small(need((p + "ffn_norm.weight").c_str()));
-            L.post_attn = up_small(need((p + "post_attention_norm.weight").c_str()));
-            L.post_ffw = up_small(need((p + "post_ffw_norm.weight").c_str()));
-            L.q_norm = up_small(need((p + "attn_q_norm.weight").c_str()));
-            L.k_norm = up_small(need((p + "attn_k_norm.weight").c_str()));
+        // ---- per-rank device setup
+        fprintf(stderr, "[dbg] load: ngpu=%d devs=%d,%d\n", ngpu, devs[0], devs[1]);
+        for (int rk = 0; rk < ngpu; rk++) {
+            CU(cudaSetDevice(devs[rk]));
+            CB(cublasCreate(&bl[rk]));
+        }
+        fprintf(stderr, "[dbg] load: cublas ok\n");
+        if (tp_on) {
+            for (int rk = 0; rk < ngpu; rk++)
+                for (int pj = 0; pj < ngpu; pj++)
+                    if (pj != rk) {
+                        CU(cudaSetDevice(devs[rk]));
+                        CU(cudaDeviceEnablePeerAccess(devs[pj], 0));
+                        fprintf(stderr, "[dbg] load: peer access %d->%d ok\n", devs[rk], devs[pj]);
+                    }
+        }
+        // ---- weights (splits are pure byte ranges of the Q4_K file; see up_q4k_rows / _cols)
+        for (int rk = 0; rk < ngpu; rk++) {
+            fprintf(stderr, "[dbg] load: weights rk=%d\n", rk);
+            emb[rk] = up_q4k(rk, need("token_embd.weight"));                    // replicated
+            head[rk] = up_q4k_rows(rk, need("output.weight"), (uint64_t)rk * V_loc, V_loc);  // row-split
+            out_norm[rk] = up_small(rk, need("output_norm.weight"));
+            for (int l = 0; l < NL; l++) {
+                LayerW& L = LW[rk][l];
+                const std::string p = "blk." + std::to_string(l) + ".";
+                L.q = up_q4k_rows(rk, need((p + "attn_q.weight").c_str()), (uint64_t)rk * QD_loc, QD_loc);
+                L.k = up_q4k(rk, need((p + "attn_k.weight").c_str()));  // replicated (2 kv heads)
+                L.v = up_q4k(rk, need((p + "attn_v.weight").c_str()));
+                L.gate = up_q4k_rows(rk, need((p + "attn_gate.weight").c_str()), (uint64_t)rk * QD_loc, QD_loc);
+                L.o = up_q4k_cols(rk, need((p + "attn_output.weight").c_str()), (uint64_t)rk * (QD_loc / 256),
+                                  QD_loc / 256);
+                L.fg = up_q4k_rows(rk, need((p + "ffn_gate.weight").c_str()), (uint64_t)rk * I_loc, I_loc);
+                L.fu = up_q4k_rows(rk, need((p + "ffn_up.weight").c_str()), (uint64_t)rk * I_loc, I_loc);
+                L.fd = up_q4k_cols(rk, need((p + "ffn_down.weight").c_str()), (uint64_t)rk * (I_loc / 256),
+                                   I_loc / 256);
+                L.attn_norm = up_small(rk, need((p + "attn_norm.weight").c_str()));
+                L.ffn_norm = up_small(rk, need((p + "ffn_norm.weight").c_str()));
+                L.post_attn = up_small(rk, need((p + "post_attention_norm.weight").c_str()));
+                L.post_ffw = up_small(rk, need((p + "post_ffw_norm.weight").c_str()));
+                L.q_norm = up_small(rk, need((p + "attn_q_norm.weight").c_str()));
+                L.k_norm = up_small(rk, need((p + "attn_k_norm.weight").c_str()));
+            }
         }
         cap = cfg.max_ctx;
         slots = cfg.slots > 0 ? cfg.slots : 1;
-        // guard: KV [NL][2][slots][cap] must fit alongside the 15.7 GB weights
+        // guard: KV [NL][2][slots][cap] must fit alongside this rank's weight shard
         {
             const size_t kv_bytes = (size_t)NL * 2 * slots * cap * KV_ROW * 2;
             if (kv_bytes > 6ULL * 1024 * 1024 * 1024) {
                 fprintf(stderr,
-                        "glimmer: KV %zu MiB too large for %d slots x cap %d (weights 15.7 GiB); cap reduced\n",
-                        kv_bytes >> 20, slots, cap);
+                        "glimmer: KV %zu MiB too large for %d slots x cap %d; cap reduced\n", kv_bytes >> 20,
+                        slots, cap);
                 cap = (int)(6ULL * 1024 * 1024 * 1024 / ((size_t)NL * 2 * slots * KV_ROW * 2));
                 cap = (cap / 64) * 64;
             }
         }
-        CU(cudaMalloc(&kv, (size_t)NL * 2 * slots * cap * KV_ROW * 2));
-        CU(cudaMalloc(&resid, (size_t)cfg.chunk * H * 2));
-        CU(cudaMalloc(&xn, (size_t)cfg.chunk * H * 2));
-        CU(cudaMalloc(&cur, (size_t)cfg.chunk * H * 2));
-        CU(cudaMalloc(&proj, (size_t)cfg.chunk * PSTRIDE * 2));
-        CU(cudaMalloc(&oproj, (size_t)cfg.chunk * H * 2));
-        CU(cudaMalloc(&act, (size_t)cfg.chunk * I * 2));
-        CU(cudaMalloc(&ubuf, (size_t)cfg.chunk * I * 2));
-        CU(cudaMalloc(&gated, (size_t)cfg.chunk * QD * 2));
-        CU(cudaMalloc(&emb_rows, (size_t)cfg.chunk * H * 2));
-        CU(cudaMalloc(&ws, (size_t)I * H * 2));
-        CU(cudaMalloc(&tmpf, (size_t)16 * I * 4));  // batch GEMV scratch: 2 x 8 rows x I floats (fg+fu)
-        CU(cudaMalloc(&logits, VOCAB * 4));
-        CU(cudaMalloc(&logits_batch, (size_t)slots * VOCAB * 4));
-        CU(cudaMalloc(&pos_dev, cfg.chunk * 4));
-        CU(cudaMalloc(&tok_dev, cfg.chunk * 4));
-        CU(cudaMalloc(&slot_dev, cfg.chunk * 4));
-        CU(cudaMalloc(&npos_dev, slots * 4));
-        CU(cudaMalloc(&los_dev, slots * 4));
+        // ---- buffers
+        for (int rk = 0; rk < ngpu; rk++) {
+            CU(cudaSetDevice(devs[rk]));
+            CU(cudaMalloc(&kv[rk], (size_t)NL * 2 * slots * cap * KV_ROW * 2));
+            CU(cudaMalloc(&resid[rk], (size_t)cfg.chunk * H * 2));
+            CU(cudaMalloc(&xn[rk], (size_t)cfg.chunk * H * 2));
+            CU(cudaMalloc(&cur[rk], (size_t)cfg.chunk * H * 2));
+            CU(cudaMalloc(&proj[rk], (size_t)cfg.chunk * pstride * 2));
+            CU(cudaMalloc(&oproj[rk], (size_t)cfg.chunk * H * 2));
+            CU(cudaMalloc(&act[rk], (size_t)cfg.chunk * I_loc * 2));
+            CU(cudaMalloc(&ubuf[rk], (size_t)cfg.chunk * I_loc * 2));
+            CU(cudaMalloc(&gated[rk], (size_t)cfg.chunk * QD_loc * 2));
+            CU(cudaMalloc(&emb_rows[rk], (size_t)cfg.chunk * H * 2));
+            CU(cudaMalloc(&ws[rk], (size_t)I_loc * H * 2));
+            CU(cudaMalloc(&tmpf[rk], (size_t)16 * I * 4));  // batch GEMV scratch (2 x 8 rows x I floats)
+            CU(cudaMalloc(&ar_part[rk], (size_t)8 * H * 4));
+            CU(cudaMalloc(&logits[rk], (size_t)V_loc * 4));
+            CU(cudaMalloc(&logits_batch[rk], (size_t)slots * V_loc * 4));
+            CU(cudaMalloc(&pos_dev[rk], cfg.chunk * 4));
+            CU(cudaMalloc(&tok_dev[rk], cfg.chunk * 4));
+            CU(cudaMalloc(&slot_dev[rk], cfg.chunk * 4));
+            CU(cudaMalloc(&npos_dev[rk], slots * 4));
+            CU(cudaMalloc(&los_dev[rk], slots * 4));
+            if (tp_on) {
+                CU(cudaMalloc(&ctl[rk], 6 * 4));
+                CU(cudaMemset(ctl[rk], 0, 6 * 4));
+                CU(cudaMalloc(&ar_recv[rk], (size_t)2 * std::max((size_t)8 * H * 4, (size_t)cfg.chunk * H * 2)));
+                CU(cudaMalloc(&ag_recv[rk], (size_t)2 * 8 * V_loc * 4));
+                CU(cudaStreamCreateWithFlags(&ar_st[rk], cudaStreamNonBlocking));
+                for (int p = 0; p < 2; p++)
+                    CU(cudaEventCreateWithFlags(&ar_ev[rk][p], cudaEventDisableTiming));
+            }
+        }
+        CU(cudaSetDevice(devs[0]));
+        CU(cudaMalloc(&logits_full, (size_t)VOCAB * 4));
+        CU(cudaMalloc(&logits_batch_full, (size_t)slots * VOCAB * 4));
         slot_pos = new int[slots]();
         slot_active = new int[slots]();
         last_tok = new int[slots]();
         npos_h.resize(slots);
         los_h.resize(slots);
         logits_host.resize(VOCAB);
+        // ---- TP wiring: each rank's collectives point at the peer's buffers (UVA device pointers,
+        // valid in this context after EnablePeerAccess; same process, no IPC needed)
+        if (tp_on) {
+            for (int rk = 0; rk < ngpu; rk++) {
+                const int pj = 1 - rk;
+                tp_ar[rk] = TpCtl{ctl[rk], ar_recv[pj], ctl[pj], 0};
+                tp_ag[rk] = TpCtl{ctl[rk], ag_recv[pj], ctl[pj], 0};
+            }
+        }
+        if (cfg.verbose)
+            printf("glimmer: loaded %s on %d card%s (QD_loc %d, I_loc %d, V_loc %d, tp %s)\n", main_gguf.c_str(),
+                   ngpu, ngpu > 1 ? "s" : "", QD_loc, I_loc, V_loc, tp_on ? "on" : "off");
         return true;
     }
 };
@@ -800,20 +983,42 @@ int Engine::prefill_slot(int slot, const int* ids, int n) {
             hpos[i] = p0 + i;
             htok[i] = ids[p0 + i];
         }
-        CU(cudaMemcpy(im.pos_dev, hpos.data(), m * 4, cudaMemcpyHostToDevice));
-        CU(cudaMemcpy(im.tok_dev, htok.data(), m * 4, cudaMemcpyHostToDevice));
-        CU(cudaMemcpy(im.slot_dev, hslot.data(), m * 4, cudaMemcpyHostToDevice));
-        k_deq_emb_rows<<<m, dim3(32, 8)>>>(im.emb, im.tok_dev, im.emb_rows, H);
+        for (int rk = 0; rk < im.ngpu; rk++) {
+            CU(cudaSetDevice(im.devs[rk]));
+            CU(cudaMemcpy(im.pos_dev[rk], hpos.data(), m * 4, cudaMemcpyHostToDevice));
+            CU(cudaMemcpy(im.tok_dev[rk], htok.data(), m * 4, cudaMemcpyHostToDevice));
+            CU(cudaMemcpy(im.slot_dev[rk], hslot.data(), m * 4, cudaMemcpyHostToDevice));
+            k_deq_emb_rows<<<m, dim3(32, 8)>>>(im.emb[rk], im.tok_dev[rk], im.emb_rows[rk], H);
+        }
+        fprintf(stderr, "[dbg] prefill: entering forward m=%d p0=%d\n", m, p0);
         im.forward(m, p0);
+        fprintf(stderr, "[dbg] prefill: forward done\n");
         p0 += m;
         mlast = m;
     }
     (void)mlast;
     // head on the last row of xn (xn holds the last chunk's mlast rows)
-    const int rows = mlast;
-    k_gemv_q4k<1><<<VOCAB, dim3(32, 8)>>>(im.head, im.xn + (size_t)(rows - 1) * H, im.logits, VOCAB, H);
-    k_softcap<<<(VOCAB + 255) / 256, 256>>>(im.logits, VOCAB, LOGIT_SCALE, SOFTCAP);
-    CU(cudaMemcpy(im.logits_host.data(), im.logits, VOCAB * 4, cudaMemcpyDeviceToHost));
+    {
+        Impl& m2 = im;
+        for (int rk = 0; rk < m2.ngpu; rk++) {
+            CU(cudaSetDevice(m2.devs[rk]));
+            k_gemv_q4k<1><<<m2.V_loc, dim3(32, 8)>>>(m2.head[rk], m2.xn[rk] + (size_t)(mlast - 1) * H,
+                                                     m2.logits[rk], m2.V_loc, H, m2.V_loc);
+            if (m2.tp_on) {
+                const int pj = 1 - rk;
+                CU(cudaMemcpyPeerAsync(m2.ag_recv[pj], m2.devs[pj], m2.logits[rk], m2.devs[rk],
+                                       (size_t)m2.V_loc * 4, nullptr));
+                CU(cudaDeviceSynchronize());
+                if (rk == 0)
+                    k_ag_assemble<<<64, 256>>>(m2.logits[rk], (const float*)m2.ag_recv[rk], m2.logits_full, 1,
+                                               m2.V_loc);
+            }
+        }
+        CU(cudaSetDevice(m2.devs[0]));
+        const float* lg2 = m2.tp_on ? m2.logits_full : m2.logits[0];
+        k_softcap<<<(VOCAB + 255) / 256, 256>>>(const_cast<float*>(lg2), VOCAB, LOGIT_SCALE, SOFTCAP);
+        CU(cudaMemcpy(m2.logits_host.data(), lg2, VOCAB * 4, cudaMemcpyDeviceToHost));
+    }
     const int t = im.sample_row(im.logits_host.data());
     if (slot == 0) {
         im.pos = n;
@@ -830,9 +1035,9 @@ int Engine::prefill_slot(int slot, const int* ids, int n) {
 
 int Engine::prefill(const int* ids, int n) { return prefill_slot(0, ids, n); }
 
-// batch decode step: one GEMV pass over the active slots' rows (weights read once).
+// batch decode step: one GEMV pass over the active slots' rows (weights read once per rank).
 // Rows are processed in chunks of at most 8 (the GEMV<8> tile); > 8 active slots run as
-// sequential chunks (still one weight-read pass per chunk).
+// sequential chunks (still one weight-read pass per chunk per rank).
 void Engine::step_batch(const int* tok, int* out) {
     Impl& im = *im_;
     std::vector<int> rows;
@@ -849,10 +1054,13 @@ void Engine::step_batch(const int* tok, int* out) {
             htok[i] = tok ? tok[s] : im.last_tok[s];
             hslot[i] = s;
         }
-        CU(cudaMemcpy(im.pos_dev, hpos.data(), m * 4, cudaMemcpyHostToDevice));
-        CU(cudaMemcpy(im.tok_dev, htok.data(), m * 4, cudaMemcpyHostToDevice));
-        CU(cudaMemcpy(im.slot_dev, hslot.data(), m * 4, cudaMemcpyHostToDevice));
-        k_deq_emb_rows<<<m, dim3(32, 8)>>>(im.emb, im.tok_dev, im.emb_rows, H);
+        for (int rk = 0; rk < im.ngpu; rk++) {
+            CU(cudaSetDevice(im.devs[rk]));
+            CU(cudaMemcpy(im.pos_dev[rk], hpos.data(), m * 4, cudaMemcpyHostToDevice));
+            CU(cudaMemcpy(im.tok_dev[rk], htok.data(), m * 4, cudaMemcpyHostToDevice));
+            CU(cudaMemcpy(im.slot_dev[rk], hslot.data(), m * 4, cudaMemcpyHostToDevice));
+            k_deq_emb_rows<<<m, dim3(32, 8)>>>(im.emb[rk], im.tok_dev[rk], im.emb_rows[rk], H);
+        }
         im.forward_batch(m);
         im.head_batch(m, out + c0);
         for (int i = 0; i < m; i++) {
@@ -865,22 +1073,16 @@ void Engine::step_batch(const int* tok, int* out) {
 int Engine::decode(int tok) {
     Impl& im = *im_;
     if (im.pos + 1 > im.cap) return -1;
-    CU(cudaMemcpy(im.tok_dev, &tok, 4, cudaMemcpyHostToDevice));
-    int hpos = im.pos;
-    CU(cudaMemcpy(im.pos_dev, &hpos, 4, cudaMemcpyHostToDevice));
-    k_deq_emb_rows<<<1, dim3(32, 8)>>>(im.emb, im.tok_dev, im.emb_rows, H);
+    const int hpos = im.pos;
+    for (int rk = 0; rk < im.ngpu; rk++) {
+        CU(cudaSetDevice(im.devs[rk]));
+        CU(cudaMemcpy(im.tok_dev[rk], &tok, 4, cudaMemcpyHostToDevice));
+        CU(cudaMemcpy(im.pos_dev[rk], &hpos, 4, cudaMemcpyHostToDevice));
+        k_deq_emb_rows<<<1, dim3(32, 8)>>>(im.emb[rk], im.tok_dev[rk], im.emb_rows[rk], H);
+    }
     im.forward(1, im.pos);
     im.pos++;
     const int t = im.head_sample();
-    if (getenv("GLIMMER_DUMP_DECLOGITS")) {
-        static FILE* df = nullptr;
-        if (!df) df = fopen(getenv("GLIMMER_DUMP_DECLOGITS"), "wb");
-        if (df) {
-            fwrite(im.logits_host.data(), 4, VOCAB, df);
-            int ti = t;
-            fwrite(&ti, 4, 1, df);
-        }
-    }
     return t;
 }
 
@@ -907,7 +1109,7 @@ void Engine::reset() {
 void Engine::logits(float* out, int row) {
     Impl& im = *im_;
     (void)row;
-    cudaMemcpy(out, im.logits, VOCAB * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(out, im.tp_on ? im.logits_full : im.logits[0], VOCAB * 4, cudaMemcpyDeviceToHost);
 }
 
 int q4k_selftest(int dev) {
@@ -1010,8 +1212,10 @@ void* glimmer_create(const char* gguf_dir, const char* devices, int max_ctx, int
         const char* p = devices;
         while (*p) {
             cfg.devices.push_back(atoi(p));
-            p = strpbrk(p, ", ");
-            if (p && *p) p++;
+            const char* q = strpbrk(p, ", ");
+            if (!q) break;
+            p = q + 1;
+            while (*p == ',' || *p == ' ') p++;
         }
     }
     Engine* e = create(cfg);

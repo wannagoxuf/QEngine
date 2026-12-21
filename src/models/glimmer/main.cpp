@@ -14,6 +14,15 @@
 #include "tokenizer.h"
 
 int main(int argc, char** argv) {
+    // Device visibility: set ONCE at startup, before anything initializes CUDA (libllama's
+    // ggml_cuda_init probes every visible card at backend init; changing the env later has no
+    // effect). GLIMMER_DEVICES lists the PHYSICAL cards to use ("0,1" = TP2 on GPU0/1); they
+    // become visible ordinals 0..n-1, which is what the engine addresses. Default: card 0.
+    {
+        const char* envd = getenv("GLIMMER_DEVICES");
+        std::string vis = (envd && *envd) ? envd : "0";
+        setenv("CUDA_VISIBLE_DEVICES", vis.c_str(), 1);
+    }
     std::string gguf_dir = "/D/home/wannago/work/models/Muse-Glimmer-1.5-30B-GGUF";
     std::string prompt = "The capital of France is";
     std::string file;
@@ -88,7 +97,23 @@ int main(int argc, char** argv) {
     glimmer::Config cfg;
     cfg.gguf_dir = gguf_dir;
     cfg.main_file = main_file;
-    cfg.devices = {dev};
+    // device list: the physical cards of GLIMMER_DEVICES are now visible ordinals 0..n-1
+    {
+        const char* envd = getenv("GLIMMER_DEVICES");
+        if (envd && *envd && strchr(envd, ',')) {
+            cfg.devices.clear();
+            const char* p = envd;
+            while (*p) {
+                cfg.devices.push_back((int)cfg.devices.size());  // visible ordinal
+                const char* q = strpbrk(p, ", ");
+                if (!q) break;
+                p = q + 1;
+                while (*p == ',' || *p == ' ') p++;
+            }
+        } else {
+            cfg.devices = {dev};
+        }
+    }
     cfg.max_ctx = max_ctx;
     cfg.chunk = chunk;
     cfg.slots = batch > 0 ? batch : 1;
