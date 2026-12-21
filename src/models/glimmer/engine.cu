@@ -562,17 +562,6 @@ struct Engine::Impl {
         for (int rk = 0; rk < ngpu; rk++) {
             CU(cudaSetDevice(devs[rk]));
             k_rmsnorm<true><<<m, 256>>>(resid[rk], out_norm[rk], xn[rk], H, EPS);  // final norm
-            if (getenv("GLIMMER_DUMP_XFINAL")) {
-                char path[128];
-                snprintf(path, sizeof path, "%s_xf_r%d.bin", getenv("GLIMMER_DUMP_XFINAL"), rk);
-                FILE* cf = fopen(path, "wb");
-                if (cf) {
-                    std::vector<bf16> hx((size_t)m * H);
-                    cudaMemcpy(hx.data(), xn[rk], (size_t)m * H * 2, cudaMemcpyDeviceToHost);
-                    fwrite(hx.data(), 2, hx.size(), cf);
-                    fclose(cf);
-                }
-            }
         }
     }
 
@@ -701,30 +690,6 @@ struct Engine::Impl {
                     k_ag_assemble<<<64, 256>>>(logits[rk], (const float*)ag_recv[rk], logits_full, 1, V_loc);
             }
         }
-        if (getenv("GLIMMER_DUMP_HEAD")) {
-            for (int rk = 0; rk < ngpu; rk++) {
-                CU(cudaSetDevice(devs[rk]));
-                char path[128];
-                snprintf(path, sizeof path, "%s_hl_r%d.bin", getenv("GLIMMER_DUMP_HEAD"), rk);
-                FILE* cf = fopen(path, "wb");
-                if (cf) {
-                    std::vector<float> hv((size_t)V_loc);
-                    cudaMemcpy(hv.data(), logits[rk], (size_t)V_loc * 4, cudaMemcpyDeviceToHost);
-                    fwrite(hv.data(), 4, hv.size(), cf);
-                    fclose(cf);
-                }
-            }
-            CU(cudaSetDevice(devs[0]));
-            char path[128];
-            snprintf(path, sizeof path, "%s_hfull.bin", getenv("GLIMMER_DUMP_HEAD"));
-            FILE* cf = fopen(path, "wb");
-            if (cf) {
-                std::vector<float> hv((size_t)VOCAB);
-                cudaMemcpy(hv.data(), logits_full, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost);
-                fwrite(hv.data(), 4, hv.size(), cf);
-                fclose(cf);
-            }
-        }
         CU(cudaSetDevice(devs[0]));
         const float* lg = tp_on ? logits_full : logits[0];
         k_softcap<<<(VOCAB + 255) / 256, 256>>>(const_cast<float*>(lg), VOCAB, LOGIT_SCALE, SOFTCAP);
@@ -831,24 +796,20 @@ struct Engine::Impl {
             return false;
         }
         // ---- per-rank device setup
-        fprintf(stderr, "[dbg] load: ngpu=%d devs=%d,%d\n", ngpu, devs[0], devs[1]);
         for (int rk = 0; rk < ngpu; rk++) {
             CU(cudaSetDevice(devs[rk]));
             CB(cublasCreate(&bl[rk]));
         }
-        fprintf(stderr, "[dbg] load: cublas ok\n");
         if (tp_on) {
             for (int rk = 0; rk < ngpu; rk++)
                 for (int pj = 0; pj < ngpu; pj++)
                     if (pj != rk) {
                         CU(cudaSetDevice(devs[rk]));
                         CU(cudaDeviceEnablePeerAccess(devs[pj], 0));
-                        fprintf(stderr, "[dbg] load: peer access %d->%d ok\n", devs[rk], devs[pj]);
                     }
         }
         // ---- weights (splits are pure byte ranges of the Q4_K file; see up_q4k_rows / _cols)
         for (int rk = 0; rk < ngpu; rk++) {
-            fprintf(stderr, "[dbg] load: weights rk=%d\n", rk);
             emb[rk] = up_q4k(rk, need("token_embd.weight"));                    // replicated
             head[rk] = up_q4k_rows(rk, need("output.weight"), (uint64_t)rk * V_loc, V_loc);  // row-split
             out_norm[rk] = up_small(rk, need("output_norm.weight"));
@@ -990,9 +951,7 @@ int Engine::prefill_slot(int slot, const int* ids, int n) {
             CU(cudaMemcpy(im.slot_dev[rk], hslot.data(), m * 4, cudaMemcpyHostToDevice));
             k_deq_emb_rows<<<m, dim3(32, 8)>>>(im.emb[rk], im.tok_dev[rk], im.emb_rows[rk], H);
         }
-        fprintf(stderr, "[dbg] prefill: entering forward m=%d p0=%d\n", m, p0);
         im.forward(m, p0);
-        fprintf(stderr, "[dbg] prefill: forward done\n");
         p0 += m;
         mlast = m;
     }
