@@ -505,3 +505,23 @@ software, including hardware damage, data loss, incorrect model output or downti
 software, tested on a single machine (3× RTX 3090); use it at your own risk. Benchmark results describe that
 machine and may not reproduce on other hardware, drivers or software versions. See [LICENSE](LICENSE) for the
 binding terms.
+## 本地引擎改动记录（2026-12，wannagoxuf）
+
+> fork 维护者添加：记录 2026-12-16 ~ 12-23 在 QEngine 上做的引擎改动。均为本仓库独立分支，互不依赖、可单独构建；上游 main 不受影响。验证硬件 RTX 4090（sm_89），以 2×24GB 为主力配置。
+
+### DeepSeek-V4.1-Flash（DSV4）引擎
+
+- **`dsv4-1214`** — 1214 全功能分支。移植 Project Maya v1.2.22 视觉塔（maya::ds4，room 借用制，根治忙时 cudaMalloc OOM）+ kVisTail 专家池借让 + Engram image 屏蔽 + 两项崩溃修复（>1024 token 长文本 IMA、同文本跨图 KV 复用答错图）；NC=2 双卡 + 分布式 prefill（DSV4_PD2）+ 归档地板旋钮（DSV4_ARCH_FLOOR_GIB）；DSpark 草稿器原生 IQ2_XXS（复用主模型 GGUF 专家内核，零反量化、与主模型同源数值）。**收益**：视觉输入生产可用，16/16 图像探针对（真实照片/图表/计数/颜色形状/数字）；NC=2 下 decode 102–114 tok/s、prefill 随上下文 807→4670 tok/s；长文本零崩。
+- **`dsv4-nc2-ll12-fix`** — NC=2 attention-split 的 LL12 缓冲溢出修复：X2W/X3W 行宽从写死 NC=3 常数改为按卡数派生公式（单一真源），NC=3 位级不变（static_assert 证明）。**收益**：根治 NC=2 首请求 X3 溢出崩溃，NC=2 得以生产。
+- **`dsv4-nc2-dspark-combo`** — NC=2 + PD2 + DSpark IQ2_XXS 草稿器三合一（2.5.0 布局）。**收益**：生产 combo 栈，两卡 DeepSeek-V4.1-Flash 全功能。
+- **`dsv4-vision-combo`** — 视觉移植融合进 NC=2+DSpark combo 树（cherry-pick 2a14d7a，7 文件语义合并）。**收益**：视觉 + NC=2 + DSpark 一体。
+- **`dsv4-port-261`** — 上游 2.6.1 移植：cherry-pick NC=2 / DSpark IQ2_XXS / PD2 / ViT 四提交到 2.6.1（仅 generator.py + model_profile.py 两处冲突）。**收益**：生产切 2.6.1 且带视觉（蓝底黄圆→Yellow 实测过）。
+- **`dsv4-nc2-exp`** — NC=2 实验与加固系列：归档地板 DSV4_ARCH_FLOOR_GIB 旋钮（不因宿主内存压力丢 KV/归档）+ dashboard KV 池显示修正（不再 800% 假象）+ hand_off_pp 指针单位越界修复 + PD2 放开到 NC=2。**收益**：306K token 长请求不再因内存压力 0% 命中归档、全量重算 ~90s。
+
+### Glimmer（llama.cpp 系）引擎
+
+- **`glimmer-support`** — Glimmer 引擎支持：TP2 张量并行（Q/K/V/O+FFN 按头切两卡同时算 + all-reduce）+ decode attention 重写为 warp 级 split-K + 批量 decode 原型 + Q4_K 原生 GGUF 引擎（与 llama.cpp 逐 token 一致）。**收益**：两卡 TP2、1M 上下文上线；批量 decode 8 路并发 82 tok/s（单卡）；长上下文 attention 提速。
+
+### 构建说明
+
+dsv4 so 用宿主 CMake 编译：显式 `CXX=g++-13` + CUDA 13.1 + `--target qdsv4`（各分支 build.sh，CU 可用环境变量覆盖）。
