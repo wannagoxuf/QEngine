@@ -2,8 +2,10 @@
 # CMakeLists.txt (Linux only, not in `all`). Build: `cmake --build <dir> --target dsv4_run qdsv4`, or
 # `bash src/models/dsv4/build.sh` (configures and builds <repo>/build_dsv4/, where the server and the gates look).
 #
-# The flags are the ones the former build.sh used and must not change:
-# - sm_86 only (`-arch=sm_86`, whatever CMAKE_CUDA_ARCHITECTURES the rest of the tree builds for);
+# The flags are the ones the former build.sh used; only the architecture differs on this fork
+# branch (2026-12-23 owner order): the upstream sm_86 baseline is overridden to sm_89 here,
+# because this fork deploys on sm_89 machines only; do not merge this back to upstream main.
+# - sm_89 only (`-arch=sm_89`, whatever CMAKE_CUDA_ARCHITECTURES the rest of the tree builds for);
 # - no --use_fast_math (the reference numerics need IEEE exp / division), so this directory starts from the user's
 #   own CUDA flags, not the top-level ones; `-lineinfo` on engine.cu only;
 # - -O3 on every object and no -DNDEBUG (the host asserts stay): the build-type flags are cleared here;
@@ -32,7 +34,7 @@ set(CMAKE_CUDA_EXTENSIONS OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_CUDA_ARCHITECTURES OFF)
 
-set(QE_DSV4_COMMON $<$<COMPILE_LANGUAGE:CUDA>:-arch=sm_86> -O3)
+set(QE_DSV4_COMMON $<$<COMPILE_LANGUAGE:CUDA>:-arch=sm_89> -O3)   # fork: upstream sm_86 -> sm_89 (2026-12-23)
 
 # the engine: one device TU + sampling + the plain CPU lane, GGUF reader, safetensors reader
 add_library(dsv4_obj OBJECT engine.cu tier_lane.cpp load_gguf.cpp ../../common/load_safetensors.cpp sample.cu

@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "engine_plan.h"
+#include "tier_seed.h"
 
 // called once by a failed DCK / DCHECK before the process ends (set with DSV4_NC=4: what happened, how to go back to 3 cards)
 inline void (*dsv4_on_fatal)() = nullptr;
@@ -78,7 +79,7 @@ constexpr int MAXR = 8;     // rows of the GEMV paths (decode, later verify bloc
 // mechanism is built for cards >= 2 (ovl_init's overlap streams, the pfcpu workers, pfx's plan, xqh, cpu_l, the
 // workspace borrowing, the step graph), and moe_prefill's pd branch itself loops over the cards; only the gates were
 // the three-card era's. Opt-in: unset, every gate keeps its NC >= 3 (NC=3 behaviour is bit-identical).
-static const bool E_pd2 = getenv("DSV4_PD2") != nullptr;
+static const bool E_pd2 = seedtier::env_switch(getenv("DSV4_PD2"), true);   // [dsv4-pd2] value-based: unset/0/off = off, default on (main; review of PR #174)
 
 // [dsv4-nc2] the largest wo_b / wo_a share for nc cards (engine_plan.h derives them from attn_shares' formulas):
 // the LL12 row strides and exchange buffers size by the running card count's widest share, not a hardcoded one

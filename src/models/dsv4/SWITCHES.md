@@ -180,7 +180,7 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `DSV4_NOXPULL2` | internal | 1 | `attention.cuh:356` | `unset` | R10: one launch for the two peers' pulls |
 | `DSV4_NOXQH` | internal | 1 | `tier_plan.cuh:117` | `unset` | [dsv4-pf8-xqh] (in moe_prefill) |
 | `DSV4_NSYS` | internal | 1 | `step_launch.cuh:588` |  |  |
-| `DSV4_PD2` | user | 1 | `engine.h:79` | `unset` | [dsv4-pd2] =1: distributed prefill (and its helpers: pfcpu workers, pfx, xqh, cpu_l, the overlap streams, the step graph) on 2 cards; unset keeps the NC >= 3 gates |
+| `DSV4_PD2` | user | 1 | `engine.h:94` |  | [dsv4-pd2] on two cards the R11 distributed prefill runs as on three (its card gates are NC >= 2, DSV4_PD2=... |
 | `DSV4_PDCHK` | internal | 5 | `load.cuh:476` | `unset` |  |
 | `DSV4_PERT` | internal | 1 | `moe_prefill.cuh:1190` |  | [dsv4-pf2-klfloor] quality-gate noise band (debug): DSV4_PERT=eps:layer scales the layer's FFN output (shar... |
 | `DSV4_PFAS_MIN` | internal | 2 | `attention.cuh:673` | `unset` |  |
